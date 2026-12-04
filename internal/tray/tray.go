@@ -276,23 +276,7 @@ func launchTUI() {
 			return
 		}
 	}
-	term := system.TerminalHint()
-	if term == "" {
-		system.Notify("Kitten Meta", "没有找到可用的终端模拟器")
-		return
-	}
-	var cmd *exec.Cmd
-	switch filepath.Base(term) {
-	case "gnome-terminal":
-		cmd = exec.Command(term, "--title=Kitten Meta", "--", bin)
-	case "xfce4-terminal":
-		cmd = exec.Command(term, "--title=Kitten Meta", "-x", bin)
-	case "konsole":
-		cmd = exec.Command(term, "-p", "tabtitle=Kitten Meta", "-e", bin)
-	default:
-		cmd = exec.Command(term, "-e", bin)
-	}
-	if err := cmd.Start(); err != nil {
+	if err := system.LaunchTerminal(bin); err != nil {
 		system.Notify("Kitten Meta", "启动终端失败："+err.Error())
 	}
 }

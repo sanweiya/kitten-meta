@@ -72,22 +72,32 @@ func LaunchTerminal(bin string, args ...string) error {
 	if resolved, err := filepath.EvalSymlinks(term); err == nil {
 		base = filepath.Base(resolved)
 	}
-	var cmdArgs []string
-	switch {
-	case strings.HasPrefix(base, "gnome-terminal"):
-		cmdArgs = append([]string{"--title=Kitten Meta", "--", bin}, args...)
-	case strings.HasPrefix(base, "xfce4-terminal"):
-		cmdArgs = append([]string{"--title=Kitten Meta", "-x", bin}, args...)
-	case strings.HasPrefix(base, "konsole"):
-		cmdArgs = append([]string{"-p", "tabtitle=Kitten Meta", "-e", bin}, args...)
-	default:
-		cmdArgs = append([]string{"-e", bin}, args...)
-	}
-	cmd := exec.Command(term, cmdArgs...)
+	cmd := exec.Command(term, terminalArgs(base, bin, args...)...)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动终端失败：%w", err)
 	}
 	return nil
+}
+
+// terminalArgs returns the terminal-specific argument list. Keeping this
+// pure makes the wrapper case testable: Debian's x-terminal-emulator is
+// usually gnome-terminal.wrapper, which ignores GNOME-style --title/--
+// arguments and would otherwise open an empty terminal.
+func terminalArgs(base, bin string, args ...string) []string {
+	var out []string
+	switch {
+	case strings.Contains(base, "wrapper"):
+		out = append([]string{"-T", "Kitten Meta", "-e", bin}, args...)
+	case strings.HasPrefix(base, "gnome-terminal"):
+		out = append([]string{"--title=Kitten Meta", "--", bin}, args...)
+	case strings.HasPrefix(base, "xfce4-terminal"):
+		out = append([]string{"--title=Kitten Meta", "-x", bin}, args...)
+	case strings.HasPrefix(base, "konsole"):
+		out = append([]string{"-p", "tabtitle=Kitten Meta", "-e", bin}, args...)
+	default:
+		out = append([]string{"-e", bin}, args...)
+	}
+	return out
 }
 
 // SessionType reports x11/wayland/tty.
