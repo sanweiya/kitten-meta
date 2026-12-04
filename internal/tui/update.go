@@ -10,6 +10,7 @@ import (
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/core"
 	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/cx/kitten-meta/internal/system"
 )
 
 // Update implements tea.Model.
@@ -43,6 +44,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds := []tea.Cmd{tickCmd()}
 		if m.page == PageRules && m.tick%12 == 0 && m.snap.State == controller.StateRunning {
 			cmds = append(cmds, m.refreshPageCmd())
+		}
+		// Low-frequency authoritative resync: protects the UI from a dropped
+		// event frame and picks up changes made by the tray or another client.
+		if m.tick%15 == 0 && m.ctrl != nil {
+			cmds = append(cmds, m.reconcileCmd())
 		}
 		return m, tea.Batch(cmds...)
 	case eventMsg:
@@ -429,7 +435,7 @@ func (m *Model) handleOverviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "l":
 		return m, m.setLANCmd(!m.snap.AllowLAN)
 	case "a":
-		return m, m.setAutostartCmd(!m.settings.AutoStart)
+		return m, m.setAutostartCmd(!system.AutostartEnabled())
 	case "i":
 		return m, m.checkCoreUpdateCmd()
 	case "g":
