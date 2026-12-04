@@ -121,6 +121,9 @@ func runDesktop(p paths.Paths, opts Options) error {
 		return err
 	}
 	if !desktopShouldOpenTUI(opts.Page, st.Snapshot().SilentStart) {
+		// Silent start never creates a TUI, but if one is already open it is
+		// still useful to raise that window instead of doing nothing.
+		focusExistingTUI(p, "")
 		return nil
 	}
 	if focusExistingTUI(p, opts.Page) {
