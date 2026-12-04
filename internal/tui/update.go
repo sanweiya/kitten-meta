@@ -1,0 +1,830 @@
+package tui
+
+import (
+	"strconv"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/cx/kitten-meta/internal/config"
+	"github.com/cx/kitten-meta/internal/controller"
+	"github.com/cx/kitten-meta/internal/core"
+	"github.com/cx/kitten-meta/internal/mihomo"
+)
+
+// Update implements tea.Model.
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		m.ready = true
+		m.compact = m.settings.Compact || m.width < 78
+		m.searchInput.Width = max(20, m.width-24)
+		m.cmdInput.Width = max(20, m.width-24)
+		m.resizeModal()
+		if m.opts.OnPage != nil && m.lastPageReport == "" {
+			m.lastPageReport = m.currentPageID()
+			m.opts.OnPage(m.lastPageReport)
+		}
+		return m, nil
+	case tickMsg:
+		m.tick++
+		m.spinner++
+		if m.snap.State == controller.StateRunning && !m.snap.StartedAt.IsZero() {
+			m.snap.Uptime = time.Since(m.snap.StartedAt)
+		}
+		m.compact = m.settings.Compact || m.width < 78
+		if !m.toast.Until.IsZero() && time.Now().After(m.toast.Until) {
+			m.toast = Toast{}
+		}
+		if m.page == PageLogs && m.logFollow {
+			m.logScroll = len(m.filteredLogs())
+		}
+		cmds := []tea.Cmd{tickCmd()}
+		if m.page == PageRules && m.tick%12 == 0 && m.snap.State == controller.StateRunning {
+			cmds = append(cmds, m.refreshPageCmd())
+		}
+		return m, tea.Batch(cmds...)
+	case eventMsg:
+		cmd := m.handleEvent(controller.Event(msg))
+		return m, tea.Batch(cmd, waitEvent(m.ctrl.Events()))
+	case profilesMsg:
+		m.profiles = []controller.ProfileSummary(msg)
+		m.profileIdx = clamp(m.profileIdx, 0, max(0, len(m.profiles)-1))
+		return m, m.loadProfilePreviewCmd()
+	case profilePreviewMsg:
+		if p, ok := m.currentProfile(); ok && p.ID == msg.id {
+			m.profilePreviewID = msg.id
+			if msg.err != nil {
+				m.profilePreview = []string{"读取预览失败：" + msg.err.Error()}
+			} else {
+				m.profilePreview = msg.lines
+			}
+		}
+		return m, nil
+	case actionDoneMsg:
+		m.busy = ""
+		if msg.err != nil {
+			m.setToast("error", msg.err.Error())
+		} else if msg.info != "" {
+			m.setToast("info", msg.info)
+		} else {
+			m.setToast("success", msg.label+"完成")
+		}
+		return m, nil
+	case coreUpdateMsg:
+		m.busy = ""
+		if msg.err != nil {
+			m.setToast("error", msg.err.Error())
+			return m, nil
+		}
+		if !core.IsNewer(msg.rel.Current, msg.rel.Tag) {
+			m.setToast("info", "已是最新版本 "+msg.rel.Tag)
+			return m, nil
+		}
+		m.modal = newCoreUpdateModal(msg.rel)
+		m.resizeModal()
+		return m, nil
+	case coreInstallMsg:
+		m.busy = ""
+		m.modal = nil
+		m.coreProgress = nil
+		if msg.err != nil {
+			m.setToast("error", msg.err.Error())
+			return m, nil
+		}
+		m.setToast("success", "mihomo 已安装 · 按 R 重启内核")
+		m.pendingRestart = true
+		return m, nil
+	case manualCreatedMsg:
+		m.busy = ""
+		if msg.err != nil {
+			m.setToast("error", msg.err.Error())
+			return m, nil
+		}
+		m.setToast("success", "配置已创建，正在打开编辑器…")
+		return m, m.editProfileCmd(msg.id)
+	case execEditorMsg:
+		return m, tea.ExecProcess(msg.cmd, func(err error) tea.Msg {
+			return m.finishEditor(msg, err)
+		})
+	case refreshedMsg:
+		return m, nil
+	case NavigateMsg:
+		if msg.Page == "" {
+			return m, nil
+		}
+		page := pageFromID(msg.Page)
+		return m, m.navigate(page, true)
+	case ShowMsg:
+		// The app process already tried to raise the terminal window. Avoid a
+		// toast here so external "show" requests do not cover the footer hints.
+		return m, nil
+	case QuitMsg:
+		return m, tea.Quit
+	case ToastMsg:
+		m.setToast(msg.Level, msg.Text)
+		return m, nil
+	case tea.MouseMsg:
+		return m.handleMouse(msg)
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m *Model) handleEvent(ev controller.Event) tea.Cmd {
+	switch ev.Type {
+	case controller.EventState:
+		if snap, ok := ev.Data.(controller.Snapshot); ok {
+			m.snap = snap
+		}
+	case controller.EventMetrics, controller.EventTraffic:
+		if metrics, ok := ev.Data.(controller.Metrics); ok {
+			m.metrics = metrics
+			now := time.Now()
+			if len(m.history) == 0 || now.Sub(m.history[len(m.history)-1].At) >= 700*time.Millisecond {
+				m.history = append(m.history, controller.Sample{At: now, Up: metrics.Up, Down: metrics.Down})
+				if len(m.history) > 120 {
+					m.history = m.history[len(m.history)-120:]
+				}
+			}
+		}
+	case controller.EventLog:
+		if m.logPause {
+			m.pendingLogs++
+			return nil
+		}
+		if entry, ok := ev.Data.(controller.LogEntry); ok {
+			m.logs = append(m.logs, entry)
+			if len(m.logs) > 2000 {
+				m.logs = m.logs[len(m.logs)-2000:]
+			}
+			if m.logFollow {
+				m.logScroll = len(m.filteredLogs())
+			}
+		}
+	case controller.EventLogsCleared:
+		m.logs = nil
+		m.logScroll = 0
+	case controller.EventConnections:
+		if list, ok := ev.Data.([]mihomo.Connection); ok {
+			m.connections = list
+			m.connIdx = clamp(m.connIdx, 0, max(0, len(m.filteredConnections())-1))
+		}
+	case controller.EventProxies:
+		if view, ok := ev.Data.(controller.ProxiesView); ok {
+			m.proxies = view
+			m.syncProxySelection()
+		}
+	case controller.EventRules:
+		if list, ok := ev.Data.([]mihomo.Rule); ok {
+			m.rules = list
+			m.ruleIdx = clamp(m.ruleIdx, 0, max(0, len(m.filteredRules())-1))
+		}
+	case controller.EventProfiles:
+		if list, ok := ev.Data.([]controller.ProfileSummary); ok {
+			m.profiles = list
+			m.profileIdx = clamp(m.profileIdx, 0, max(0, len(m.profiles)-1))
+			return m.loadProfilePreviewCmd()
+		}
+	case controller.EventSettings:
+		if settings, ok := ev.Data.(config.Settings); ok {
+			m.settings = settings
+			m.compact = settings.Compact || m.width < 78
+		}
+	case controller.EventToast:
+		if toast, ok := ev.Data.(controller.Toast); ok {
+			m.setToast(toast.Level, toast.Text)
+		}
+	case controller.EventCoreProgress:
+		if progress, ok := ev.Data.(controller.CoreProgress); ok {
+			m.coreProgress = &progress
+			if m.modal != nil && m.modal.kind == modalCoreProgress {
+				m.modal.progress = progress
+			}
+		}
+	case controller.EventType("navigate"):
+		if page, ok := ev.Data.(string); ok {
+			return m.navigate(pageFromID(page), true)
+		}
+	case controller.EventType("daemon-shutdown"), controller.EventType("daemon-gone"):
+		m.setToast("info", "后台服务已停止")
+		return tea.Quit
+	case controller.EventNode, controller.EventMode, controller.EventConnectionsDel:
+		// Snapshot follows on the state event; nothing else to do.
+	}
+	return nil
+}
+
+func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	delta := 0
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		delta = -1
+	case tea.MouseButtonWheelDown:
+		delta = 1
+	}
+	if m.modal != nil {
+		if delta != 0 && m.modal.kind == modalHelp {
+			m.modal.scroll = max(0, m.modal.scroll+delta)
+			return m, nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			if zone, ok := m.zoneAt(msg.X, msg.Y); ok {
+				return m, zone.action()
+			}
+			if m.modal.kind == modalHelp {
+				m.modal = nil
+			}
+		}
+		return m, nil
+	}
+	if delta != 0 {
+		m.scrollPage(delta)
+		return m, nil
+	}
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	if zone, ok := m.zoneAt(msg.X, msg.Y); ok {
+		return m, zone.action()
+	}
+	return m, nil
+}
+
+func (m *Model) scrollPage(delta int) {
+	switch m.page {
+	case PageProxies:
+		if m.proxyFocus == 0 {
+			m.moveProxyGroup(delta)
+		} else {
+			m.moveProxyNode(delta * 2)
+		}
+	case PageProfiles:
+		m.profileIdx = clamp(m.profileIdx+delta*2, 0, max(0, len(m.filteredProfiles())-1))
+	case PageConnections:
+		m.connIdx = clamp(m.connIdx+delta*2, 0, max(0, len(m.filteredConnections())-1))
+	case PageRules:
+		m.ruleIdx = clamp(m.ruleIdx+delta*4, 0, max(0, len(m.filteredRules())-1))
+	case PageLogs:
+		m.logFollow = false
+		m.logScroll = max(0, m.logScroll+delta*3)
+	case PageSettings:
+		m.moveSetting(delta)
+	}
+}
+
+func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.modal != nil {
+		return m, m.updateModal(msg)
+	}
+	if m.cmdMode {
+		switch msg.String() {
+		case "esc":
+			m.cmdMode = false
+			m.cmdInput.Blur()
+			return m, nil
+		case "enter":
+			value := strings.TrimSpace(m.cmdInput.Value())
+			m.cmdMode = false
+			m.cmdInput.Blur()
+			return m, m.executeCommand(value)
+		default:
+			var cmd tea.Cmd
+			m.cmdInput, cmd = m.cmdInput.Update(msg)
+			return m, cmd
+		}
+	}
+	if m.searchMode {
+		switch msg.String() {
+		case "esc":
+			m.searchMode = false
+			m.search = ""
+			m.searchInput.Blur()
+			m.resetSelection()
+			return m, nil
+		case "enter":
+			m.searchMode = false
+			m.searchInput.Blur()
+			return m, nil
+		case "ctrl+u":
+			m.searchInput.SetValue("")
+			m.search = ""
+			m.resetSelection()
+			return m, nil
+		default:
+			var cmd tea.Cmd
+			m.searchInput, cmd = m.searchInput.Update(msg)
+			m.search = m.searchInput.Value()
+			m.resetSelection()
+			return m, cmd
+		}
+	}
+
+	// Page-specific keys that would otherwise be swallowed by global
+	// shortcuts. Logs uses 1–4 for levels, profiles uses R to rename.
+	if m.page == PageLogs {
+		switch msg.String() {
+		case "1", "2", "3", "4":
+			return m.handleLogsKey(msg)
+		}
+	}
+	if m.page == PageProfiles && msg.String() == "R" {
+		return m.handleProfilesKey(msg)
+	}
+
+	switch msg.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+	case "q":
+		m.modal = newConfirm("关闭 TUI", "只关闭终端界面；内核、后台服务与托盘继续运行。下次运行 kitten-meta 会自动接管。", func() tea.Cmd { return tea.Quit })
+		m.resizeModal()
+		return m, nil
+	case "Q":
+		m.modal = newConfirm("停止全部", "停止后台服务并关闭托盘？内核是否停止取决于「服务退出时停止内核」设置。", func() tea.Cmd { return m.shutdownAllCmd() })
+		m.resizeModal()
+		return m, nil
+	case "?":
+		m.openHelp()
+		return m, nil
+	case ":":
+		m.cmdMode = true
+		m.cmdInput.SetValue("")
+		m.cmdInput.Focus()
+		return m, nil
+	case "/":
+		m.searchMode = true
+		m.searchInput.SetValue(m.search)
+		m.searchInput.CursorEnd()
+		m.searchInput.Focus()
+		return m, nil
+	case "esc":
+		if m.search != "" {
+			m.search = ""
+			m.resetSelection()
+		}
+		return m, nil
+	case "1", "2", "3", "4", "5", "6", "7":
+		n, _ := strconv.Atoi(msg.String())
+		return m, m.navigate(Page(n-1), true)
+	case "tab":
+		return m, m.navigate((m.page+1)%pageCount, true)
+	case "shift+tab":
+		return m, m.navigate((m.page+pageCount-1)%pageCount, true)
+	case "m":
+		next := map[string]string{"rule": "global", "global": "direct", "direct": "rule"}[m.snap.Mode]
+		if next == "" {
+			next = "rule"
+		}
+		return m, m.setModeCmd(next)
+	case "S":
+		return m, m.toggleCoreCmd()
+	case "R":
+		return m, m.restartCoreCmd()
+	case "r":
+		return m, m.refreshPageCmd()
+	}
+
+	switch m.page {
+	case PageOverview:
+		return m.handleOverviewKey(msg)
+	case PageProxies:
+		return m.handleProxiesKey(msg)
+	case PageProfiles:
+		return m.handleProfilesKey(msg)
+	case PageConnections:
+		return m.handleConnectionsKey(msg)
+	case PageRules:
+		return m.handleRulesKey(msg)
+	case PageLogs:
+		return m.handleLogsKey(msg)
+	case PageSettings:
+		return m.handleSettingsKey(msg)
+	}
+	return m, nil
+}
+
+func (m *Model) resetSelection() {
+	m.proxyGroupIdx, m.proxyNodeIdx = 0, 0
+	m.profileIdx, m.connIdx, m.ruleIdx = 0, 0, 0
+	m.connScroll, m.ruleScroll, m.proxyGroupScroll, m.proxyNodeScroll = 0, 0, 0, 0
+	m.profileScroll, m.settingsScroll = 0, 0
+	if m.page == PageLogs {
+		m.logScroll = 0
+	}
+}
+
+func (m *Model) handleOverviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "s":
+		return m, m.setSystemProxyCmd(!m.snap.SystemProxy)
+	case "t":
+		return m, m.setTUNCmd(!m.snap.TUN)
+	case "l":
+		return m, m.setLANCmd(!m.snap.AllowLAN)
+	case "a":
+		return m, m.setAutostartCmd(!m.settings.AutoStart)
+	case "i":
+		return m, m.checkCoreUpdateCmd()
+	case "g":
+		return m, m.grantTUNCmd()
+	case "enter":
+		if m.snap.State != controller.StateRunning {
+			return m, m.startCoreCmd()
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) moveProxyGroup(delta int) {
+	groups := m.proxies.Groups
+	if len(groups) == 0 {
+		return
+	}
+	m.proxyGroupIdx = clamp(m.proxyGroupIdx+delta, 0, len(groups)-1)
+	m.proxyGroupName = groups[m.proxyGroupIdx]
+	m.proxyNodeIdx = 0
+	m.proxyNodeName = ""
+	m.proxyNodeScroll = 0
+}
+
+func (m *Model) moveProxyNode(delta int) {
+	nodes := m.visibleNodes()
+	if len(nodes) == 0 {
+		return
+	}
+	m.proxyNodeIdx = clamp(m.proxyNodeIdx+delta, 0, len(nodes)-1)
+	m.proxyNodeName = nodes[m.proxyNodeIdx].Name
+}
+
+func (m *Model) handleProxiesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "up", "k":
+		if m.proxyFocus == 0 {
+			m.moveProxyGroup(-1)
+		} else {
+			m.moveProxyNode(-1)
+		}
+	case "down", "j":
+		if m.proxyFocus == 0 {
+			m.moveProxyGroup(1)
+		} else {
+			m.moveProxyNode(1)
+		}
+	case "left", "h":
+		m.moveProxyGroup(-1)
+		m.proxyFocus = 0
+	case "right", "l":
+		m.moveProxyGroup(1)
+		m.proxyFocus = 0
+	case "tab":
+		m.proxyFocus = 1 - m.proxyFocus
+	case "enter":
+		node, ok := m.selectedNode()
+		group := m.currentGroupName()
+		if ok && group != "" {
+			if m.currentGroupAuto() {
+				m.setToast("info", "自动策略组由内核选择节点，不能手动切换")
+				return m, nil
+			}
+			return m, m.selectProxyCmd(group, node.Name)
+		}
+	case "t":
+		if node, ok := m.selectedNode(); ok {
+			return m, m.testProxyCmd(node.Name)
+		}
+	case "T":
+		if group := m.currentGroupName(); group != "" {
+			return m, m.testGroupCmd(group)
+		}
+	case "pgup":
+		m.moveProxyNode(-8)
+	case "pgdown":
+		m.moveProxyNode(8)
+	case "g":
+		m.proxyNodeIdx = 0
+	case "G":
+		m.proxyNodeIdx = max(0, len(m.visibleNodes())-1)
+	}
+	return m, nil
+}
+
+func (m *Model) handleProfilesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	list := m.filteredProfiles()
+	switch msg.String() {
+	case "up", "k":
+		m.profileIdx = clamp(m.profileIdx-1, 0, max(0, len(list)-1))
+		return m, m.loadProfilePreviewCmd()
+	case "down", "j":
+		m.profileIdx = clamp(m.profileIdx+1, 0, max(0, len(list)-1))
+		return m, m.loadProfilePreviewCmd()
+	case "pgup":
+		m.profileIdx = clamp(m.profileIdx-8, 0, max(0, len(list)-1))
+		return m, m.loadProfilePreviewCmd()
+	case "pgdown":
+		m.profileIdx = clamp(m.profileIdx+8, 0, max(0, len(list)-1))
+		return m, m.loadProfilePreviewCmd()
+	case "n":
+		m.modal = newAddProfileModal()
+		m.resizeModal()
+	case "enter":
+		if p, ok := m.currentProfile(); ok {
+			return m, m.selectProfileCmd(p.ID)
+		}
+	case "u":
+		if p, ok := m.currentProfile(); ok {
+			if p.Kind != config.KindRemote {
+				m.setToast("info", "本地配置无需从网络更新")
+				return m, nil
+			}
+			return m, m.updateProfileCmd(p.ID)
+		}
+	case "U":
+		return m, m.updateAllProfilesCmd()
+	case "e":
+		if p, ok := m.currentProfile(); ok {
+			return m, m.editProfileCmd(p.ID)
+		}
+	case "d":
+		if p, ok := m.currentProfile(); ok {
+			id := p.ID
+			m.modal = newConfirm("删除配置", "确认删除「"+p.Name+"」？此操作不可撤销。", func() tea.Cmd {
+				return m.deleteProfileCmd(id)
+			})
+			m.resizeModal()
+		}
+	case "R":
+		if p, ok := m.currentProfile(); ok {
+			id := p.ID
+			m.modal = newPrompt("重命名配置", "输入新的显示名称。", p.Name, func(value string) tea.Cmd {
+				if value == "" {
+					m.setToast("error", "名称不能为空")
+					return nil
+				}
+				return m.renameProfileCmd(id, value)
+			})
+			m.resizeModal()
+		}
+	case "a":
+		if p, ok := m.currentProfile(); ok {
+			return m, m.toggleProfileAutoCmd(p.ID, !p.AutoUpdate)
+		}
+	case "x":
+		if p, ok := m.currentProfile(); ok {
+			id := p.ID
+			defaultPath := "~/" + sanitizeFilename(p.Name) + ".yaml"
+			m.modal = newPrompt("导出配置", "输入目标路径。", defaultPath, func(value string) tea.Cmd {
+				if value == "" {
+					return nil
+				}
+				return m.exportProfileCmd(id, value)
+			})
+			m.resizeModal()
+		}
+	case "r":
+		return m, func() tea.Msg { return profilesMsg(m.ctrl.Profiles()) }
+	}
+	return m, nil
+}
+
+func sanitizeFilename(name string) string {
+	repl := strings.NewReplacer("/", "-", "\\", "-", ":", "-", "*", "-", "?", "-", "\"", "-", "<", "-", ">", "-", "|", "-", " ", "-")
+	out := strings.Trim(repl.Replace(name), "-.")
+	if out == "" {
+		return "kitten-meta"
+	}
+	return out
+}
+
+func (m *Model) handleConnectionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	list := m.filteredConnections()
+	switch msg.String() {
+	case "up", "k":
+		m.connIdx = clamp(m.connIdx-1, 0, max(0, len(list)-1))
+	case "down", "j":
+		m.connIdx = clamp(m.connIdx+1, 0, max(0, len(list)-1))
+	case "pgup":
+		m.connIdx = clamp(m.connIdx-10, 0, max(0, len(list)-1))
+	case "pgdown":
+		m.connIdx = clamp(m.connIdx+10, 0, max(0, len(list)-1))
+	case "g":
+		m.connIdx = 0
+	case "G":
+		m.connIdx = max(0, len(list)-1)
+	case "x":
+		if c, ok := m.currentConnection(); ok {
+			return m, m.closeConnectionCmd(c.ID)
+		}
+	case "X":
+		m.modal = newConfirm("断开全部连接", "确认关闭所有活动连接？", func() tea.Cmd {
+			return m.closeAllConnectionsCmd()
+		})
+		m.resizeModal()
+	case "o":
+		m.connSort = (m.connSort + 1) % 3
+		label := []string{"按主机排序", "按流量排序", "按开始时间排序"}[m.connSort]
+		m.setToast("info", label)
+	case "r":
+		return m, m.refreshPageCmd()
+	}
+	return m, nil
+}
+
+func (m *Model) handleRulesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	list := m.filteredRules()
+	switch msg.String() {
+	case "up", "k":
+		m.ruleIdx = clamp(m.ruleIdx-1, 0, max(0, len(list)-1))
+	case "down", "j":
+		m.ruleIdx = clamp(m.ruleIdx+1, 0, max(0, len(list)-1))
+	case "pgup":
+		m.ruleIdx = clamp(m.ruleIdx-12, 0, max(0, len(list)-1))
+	case "pgdown":
+		m.ruleIdx = clamp(m.ruleIdx+12, 0, max(0, len(list)-1))
+	case "g":
+		m.ruleIdx = 0
+	case "G":
+		m.ruleIdx = max(0, len(list)-1)
+	case "r":
+		return m, m.refreshPageCmd()
+	}
+	return m, nil
+}
+
+func (m *Model) handleLogsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	logs := m.filteredLogs()
+	switch msg.String() {
+	case "up", "k":
+		m.logFollow = false
+		m.logScroll = max(0, m.logScroll-1)
+	case "down", "j":
+		m.logScroll = min(len(logs), m.logScroll+1)
+		if m.logScroll >= len(logs)-1 {
+			m.logFollow = true
+		}
+	case "pgup":
+		m.logFollow = false
+		m.logScroll = max(0, m.logScroll-10)
+	case "pgdown":
+		m.logScroll = min(len(logs), m.logScroll+10)
+	case "g":
+		m.logFollow = false
+		m.logScroll = 0
+	case "G":
+		m.logFollow = true
+		m.logScroll = len(logs)
+	case "f":
+		m.logFollow = !m.logFollow
+		if m.logFollow {
+			m.logScroll = len(logs)
+		}
+		m.setToast("info", map[bool]string{true: "已跟随最新日志", false: "已暂停跟随"}[m.logFollow])
+	case "p":
+		m.logPause = !m.logPause
+		if !m.logPause {
+			m.logs = m.ctrl.Logs()
+			m.pendingLogs = 0
+			m.logFollow = true
+		}
+		m.setToast("info", map[bool]string{true: "日志显示已暂停", false: "日志显示已恢复"}[m.logPause])
+	case "1":
+		m.logLevel = ""
+		m.logFollow = true
+		m.setToast("info", "显示全部日志")
+	case "2":
+		m.logLevel = "info"
+		m.setToast("info", "显示 info 及以上日志")
+	case "3":
+		m.logLevel = "warning"
+		m.setToast("info", "显示 warning 及以上日志")
+	case "4":
+		m.logLevel = "error"
+		m.setToast("info", "显示 error 日志")
+	case "c":
+		m.ctrl.ClearLogs()
+		m.logs = nil
+		m.logScroll = 0
+		m.setToast("success", "日志已清空")
+	case "s":
+		return m, m.exportLogsCmd()
+	}
+	return m, nil
+}
+
+func (m *Model) handleSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	items := m.settingsItems()
+	switch msg.String() {
+	case "up", "k":
+		m.moveSetting(-1)
+	case "down", "j":
+		m.moveSetting(1)
+	case "pgup":
+		for i := 0; i < 6; i++ {
+			m.moveSetting(-1)
+		}
+	case "pgdown":
+		for i := 0; i < 6; i++ {
+			m.moveSetting(1)
+		}
+	case "g":
+		m.settingsIdx = 0
+		m.moveSetting(1)
+	case "G":
+		m.settingsIdx = max(0, len(items)-1)
+		m.moveSetting(-1)
+	case "enter":
+		if m.settingsIdx >= 0 && m.settingsIdx < len(items) && items[m.settingsIdx].activate != nil {
+			return m, items[m.settingsIdx].activate()
+		}
+	case "i":
+		return m, m.checkCoreUpdateCmd()
+	case "y":
+		return m, m.grantTUNCmd()
+	case "o":
+		return m, m.openDataDirCmd()
+	case "R":
+		return m, m.restartCoreCmd()
+	}
+	return m, nil
+}
+
+func (m *Model) executeCommand(line string) tea.Cmd {
+	if line == "" {
+		return nil
+	}
+	fields := strings.Fields(line)
+	cmd := strings.ToLower(fields[0])
+	args := fields[1:]
+	switch cmd {
+	case "start":
+		return m.startCoreCmd()
+	case "stop":
+		return m.stopCoreCmd()
+	case "restart":
+		return m.restartCoreCmd()
+	case "toggle":
+		return m.toggleCoreCmd()
+	case "quit", "exit":
+		return tea.Quit
+	case "shutdown", "quit-all":
+		m.modal = newConfirm("停止全部", "停止后台服务并关闭托盘？内核是否停止取决于「服务退出时停止内核」设置。", func() tea.Cmd { return m.shutdownAllCmd() })
+		m.resizeModal()
+		return nil
+	case "mode":
+		if len(args) == 0 {
+			m.setToast("error", "用法：mode rule|global|direct")
+			return nil
+		}
+		return m.setModeCmd(args[0])
+	case "proxy":
+		if len(args) == 0 {
+			m.setToast("error", "用法：proxy on|off")
+			return nil
+		}
+		return m.setSystemProxyCmd(args[0] == "on" || args[0] == "true")
+	case "tun":
+		if len(args) == 0 {
+			m.setToast("error", "用法：tun on|off")
+			return nil
+		}
+		return m.setTUNCmd(args[0] == "on" || args[0] == "true")
+	case "lan":
+		if len(args) == 0 {
+			m.setToast("error", "用法：lan on|off")
+			return nil
+		}
+		return m.setLANCmd(args[0] == "on" || args[0] == "true")
+	case "page":
+		if len(args) == 0 {
+			m.setToast("error", "用法：page overview|proxies|profiles|connections|rules|logs|settings")
+			return nil
+		}
+		return m.navigate(pageFromID(args[0]), true)
+	case "refresh":
+		return m.refreshPageCmd()
+	case "update":
+		if len(args) > 0 && args[0] == "all" {
+			return m.updateAllProfilesCmd()
+		}
+		if p, ok := m.currentProfile(); ok {
+			return m.updateProfileCmd(p.ID)
+		}
+	case "install-core", "core-update":
+		return m.checkCoreUpdateCmd()
+	case "help":
+		m.openHelp()
+		return nil
+	case "logs":
+		return m.navigate(PageLogs, true)
+	case "settings":
+		return m.navigate(PageSettings, true)
+	case "test":
+		if node, ok := m.selectedNode(); ok {
+			return m.testProxyCmd(node.Name)
+		}
+	default:
+		m.setToast("error", "未知命令："+line)
+	}
+	return nil
+}

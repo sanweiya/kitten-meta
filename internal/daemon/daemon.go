@@ -1,0 +1,508 @@
+// Package daemon is the long-lived process that owns the mihomo core, the
+// controller, the tray companion and the local RPC/event socket.
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/cx/kitten-meta/internal/config"
+	"github.com/cx/kitten-meta/internal/controller"
+	"github.com/cx/kitten-meta/internal/core"
+	"github.com/cx/kitten-meta/internal/ipc"
+	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/cx/kitten-meta/internal/system"
+	"github.com/cx/kitten-meta/internal/version"
+)
+
+// Options configures the daemon.
+type Options struct {
+	Socket string
+	NoTray bool
+	Debug  bool
+}
+
+type Daemon struct {
+	paths    paths.Paths
+	settings *config.SettingsStore
+	profiles *config.ProfileStore
+	ctrl     *controller.Controller
+	server   *ipc.Server
+	tray     *trayManager
+	page     atomic.Value
+
+	once sync.Once
+	done chan struct{}
+}
+
+// Run starts the daemon and blocks until it shuts down.
+func Run(opts Options) error {
+	p := paths.Resolve()
+	if opts.Socket != "" {
+		p.Socket = opts.Socket
+	}
+	if err := p.Ensure(); err != nil {
+		return err
+	}
+	_ = os.Setenv("KITTEN_META_SOCKET", p.Socket)
+	setupLogging(p, opts.Debug)
+
+	if ipc.WaitForServer(p.Socket) {
+		// Autostart entries and desktop "open" actions may race with an
+		// already-running daemon; that is a successful no-op, not an error.
+		log.Printf("后台服务已在运行，忽略本次启动")
+		return nil
+	}
+	settings, err := config.LoadSettings(p.Settings)
+	if err != nil {
+		return err
+	}
+	if settings.Snapshot().AutoStart {
+		// Migrate older entries that launched the terminal TUI and keep the
+		// Exec path correct after an upgrade.
+		if exe, err := os.Executable(); err == nil {
+			if err := system.SetAutostart(true, exe); err != nil {
+				log.Printf("刷新开机启动项失败：%v", err)
+			}
+		}
+	}
+	profiles, err := config.LoadProfiles(p.ProfileIdx, p.Profiles)
+	if err != nil {
+		return err
+	}
+	coreMgr := core.New(p, settings)
+	sysProxy := system.NewSystemProxy(p)
+	ctrl := controller.New(p, settings, profiles, coreMgr, sysProxy)
+
+	d := &Daemon{
+		paths:    p,
+		settings: settings,
+		profiles: profiles,
+		ctrl:     ctrl,
+		done:     make(chan struct{}),
+	}
+	d.page.Store("overview")
+	server, err := ipc.NewServer(p.Socket, d.handle)
+	if err != nil {
+		// Another daemon won the race. Do not touch system proxy/core here.
+		return err
+	}
+	d.server = server
+	defer d.Shutdown()
+
+	_ = os.WriteFile(p.DaemonPID, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	defer os.Remove(p.DaemonPID)
+
+	go d.forwardEvents()
+	go d.stateLoop()
+
+	if !opts.NoTray && settings.Snapshot().ShowTray {
+		if err := d.startTray(); err != nil {
+			log.Printf("启动托盘失败：%v", err)
+			_ = settings.Set(func(st *config.Settings) { st.ShowTray = false })
+		}
+	}
+
+	s := settings.Snapshot()
+	if s.AutoStartCore || s.SystemProxyPreference || s.TUN {
+		go func() {
+			time.Sleep(700 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+			defer cancel()
+			if err := ctrl.Start(ctx); err != nil {
+				log.Printf("自动启动内核失败：%v", err)
+			}
+		}()
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		select {
+		case <-ctx.Done():
+			d.Shutdown()
+		case <-d.done:
+		}
+	}()
+
+	log.Printf("%s daemon %s 启动，socket=%s", version.AppName, version.Version, p.Socket)
+	<-d.done
+	log.Printf("后台服务已退出")
+	return nil
+}
+
+func setupLogging(p paths.Paths, debug bool) {
+	f, err := os.OpenFile(p.DaemonLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	if debug {
+		log.SetOutput(io.MultiWriter(os.Stderr, f))
+	} else {
+		log.SetOutput(f)
+	}
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+}
+
+// Shutdown stops the core (per setting), the tray and the server.
+func (d *Daemon) Shutdown() {
+	d.once.Do(func() {
+		// Let attached TUIs know before their socket disappears.
+		d.server.BroadcastEvent(ipc.Event{Type: "daemon-shutdown"})
+		if d.tray != nil {
+			d.tray.Stop()
+		}
+		d.ctrl.Shutdown(context.Background())
+		d.server.Close()
+		_ = os.Remove(d.paths.DaemonPID)
+		close(d.done)
+	})
+}
+
+func (d *Daemon) forwardEvents() {
+	for {
+		select {
+		case <-d.done:
+			return
+		case ev := <-d.ctrl.Events():
+			data, err := json.Marshal(ev.Data)
+			if err != nil {
+				continue
+			}
+			d.server.BroadcastEvent(ipc.Event{Type: string(ev.Type), Data: data})
+		}
+	}
+}
+
+func (d *Daemon) stateLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var cachedProfiles []ipc.ProfileLite
+	lastProfiles := time.Time{}
+	var lastState ipc.State
+	haveState := false
+	for {
+		select {
+		case <-d.done:
+			return
+		case <-ticker.C:
+			if time.Since(lastProfiles) > 8*time.Second {
+				cachedProfiles = cachedProfiles[:0]
+				for _, p := range d.ctrl.Profiles() {
+					cachedProfiles = append(cachedProfiles, ipc.ProfileLite{ID: p.ID, Name: p.Name, Kind: p.Kind, Current: p.Current})
+				}
+				lastProfiles = time.Now()
+			}
+			snap := d.ctrl.Snapshot()
+			metrics := d.ctrl.Metrics()
+			page, _ := d.page.Load().(string)
+			state := ipc.State{
+				AppRunning:      true,
+				CoreState:       string(snap.State),
+				Error:           snap.Error,
+				Mode:            snap.Mode,
+				SystemProxy:     snap.SystemProxy,
+				SystemProxyPref: snap.SystemProxyPref,
+				TUN:             snap.TUN,
+				AllowLAN:        snap.AllowLAN,
+				Autostart:       system.AutostartEnabled(),
+				IPv6:            snap.IPv6,
+				ProfileID:       snap.ProfileID,
+				ProfileName:     snap.ProfileName,
+				SpeedUp:         metrics.Up,
+				SpeedDown:       metrics.Down,
+				UpTotal:         metrics.UpTotal,
+				DownTotal:       metrics.DownTotal,
+				Connections:     metrics.Connections,
+				Memory:          metrics.Memory,
+				Version:         snap.CoreVersion,
+				Page:            page,
+				Profiles:        append([]ipc.ProfileLite(nil), cachedProfiles...),
+				UpdatedAt:       time.Now().Unix(),
+			}
+			if !haveState || !lastState.Equal(state) {
+				d.server.SetState(state)
+				lastState = state
+				haveState = true
+			}
+		}
+	}
+}
+
+func (d *Daemon) startTray() error {
+	if d.tray == nil {
+		d.tray = &trayManager{paths: d.paths}
+	}
+	return d.tray.Start()
+}
+
+func (d *Daemon) stopTray() {
+	if d.tray != nil {
+		d.tray.Stop()
+	}
+}
+
+func (d *Daemon) handle(cmd string, args map[string]any) (any, error) {
+	switch cmd {
+	case ipc.CmdPing:
+		return nil, nil
+	case ipc.CmdShow:
+		if d.server.HasRole("tui") {
+			if !system.ActivateWindow() {
+				system.Notify("Kitten Meta", "TUI 已在终端中运行")
+			}
+			return nil, nil
+		}
+		launchTUI("")
+		return nil, nil
+	case ipc.CmdPage:
+		page := strArg(args, "page")
+		if page == "" {
+			return nil, fmt.Errorf("缺少页面参数")
+		}
+		d.page.Store(page)
+		data, _ := json.Marshal(page)
+		d.server.BroadcastEvent(ipc.Event{Type: "navigate", Data: data})
+		if d.server.HasRole("tui") {
+			if !system.ActivateWindow() {
+				system.Notify("Kitten Meta", "TUI 已在终端中运行")
+			}
+			return nil, nil
+		}
+		launchTUI(page)
+		return nil, nil
+	case ipc.CmdQuit:
+		// Tray "退出" means a complete exit: stop the core even if the
+		// advanced "stop core on daemon exit" preference is disabled.
+		go func() {
+			time.Sleep(120 * time.Millisecond)
+			d.ctrl.Stop(context.Background())
+			d.Shutdown()
+		}()
+		return nil, nil
+	case "shutdown":
+		go func() {
+			time.Sleep(120 * time.Millisecond)
+			d.Shutdown()
+		}()
+		return nil, nil
+	case "snapshot":
+		return d.ctrl.Snapshot(), nil
+	case "settings":
+		return d.ctrl.Settings(), nil
+	case "metrics":
+		return d.ctrl.Metrics(), nil
+	case "history":
+		return d.ctrl.History(), nil
+	case "logs":
+		return d.ctrl.Logs(), nil
+	case "connections":
+		return d.ctrl.Connections(), nil
+	case "rules":
+		return d.ctrl.Rules(), nil
+	case "proxies":
+		return d.ctrl.Proxies(), nil
+	case "profiles":
+		return d.ctrl.Profiles(), nil
+	case "profile-content":
+		return d.ctrl.ProfileContent(strArg(args, "id"))
+	case "start":
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+		return nil, d.ctrl.Start(ctx)
+	case "stop":
+		d.ctrl.Stop(context.Background())
+		return nil, nil
+	case "toggle", ipc.CmdToggleCore:
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+		return nil, d.ctrl.Toggle(ctx)
+	case "restart":
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+		return nil, d.ctrl.Restart(ctx)
+	case "set-mode":
+		return nil, d.ctrl.SetMode(strArg(args, "mode"))
+	case "set-system-proxy":
+		return nil, d.ctrl.SetSystemProxy(boolArg(args, "enabled"))
+	case "set-tun":
+		return nil, d.ctrl.SetTUN(boolArg(args, "enabled"))
+	case "set-tun-stack":
+		return nil, d.ctrl.SetTUNStack(strArg(args, "stack"))
+	case "set-lan":
+		return nil, d.ctrl.SetAllowLAN(boolArg(args, "enabled"))
+	case "set-ipv6":
+		return nil, d.ctrl.SetIPv6(boolArg(args, "enabled"))
+	case "set-autostart":
+		// Login autostart must start the daemon and tray, not open a terminal.
+		exec := findDaemonBinary()
+		if exec == "" {
+			exec = strArg(args, "exec")
+		}
+		return nil, d.ctrl.SetAutostart(boolArg(args, "enabled"), exec)
+	case "copy-env":
+		s := d.ctrl.Settings()
+		env := fmt.Sprintf("export http_proxy=http://127.0.0.1:%d\nexport https_proxy=http://127.0.0.1:%d\nexport all_proxy=socks5://127.0.0.1:%d\nexport HTTP_PROXY=http://127.0.0.1:%d\nexport HTTPS_PROXY=http://127.0.0.1:%d\nexport ALL_PROXY=socks5://127.0.0.1:%d\nexport no_proxy=localhost,127.0.0.1,::1\nexport NO_PROXY=localhost,127.0.0.1,::1\n", s.MixedPort, s.MixedPort, s.MixedPort, s.MixedPort, s.MixedPort, s.MixedPort)
+		return nil, system.CopyToClipboard(env)
+	case "set-auto-start-core":
+		return nil, d.ctrl.SetAutoStartCore(boolArg(args, "enabled"))
+	case "set-stop-on-quit":
+		return nil, d.ctrl.SetStopCoreOnQuit(boolArg(args, "enabled"))
+	case "set-auto-update":
+		return nil, d.ctrl.SetAutoUpdateProfiles(boolArg(args, "enabled"))
+	case "set-silent-start":
+		return nil, d.ctrl.SetSilentStart(boolArg(args, "enabled"))
+	case "set-show-tray":
+		enabled := boolArg(args, "enabled")
+		if err := d.ctrl.SetShowTray(enabled); err != nil {
+			return nil, err
+		}
+		if enabled {
+			if err := d.startTray(); err != nil {
+				_ = d.ctrl.SetShowTray(false)
+				return nil, err
+			}
+			return nil, nil
+		}
+		d.stopTray()
+		return nil, nil
+	case "set-update-interval":
+		return nil, d.ctrl.SetUpdateInterval(intArg(args, "hours"))
+	case "set-ports":
+		return nil, d.ctrl.SetPorts(intArg(args, "mixed"), intArg(args, "api"))
+	case "set-test-url":
+		return nil, d.ctrl.SetTestURL(strArg(args, "url"))
+	case "set-log-level":
+		return nil, d.ctrl.SetLogLevel(strArg(args, "level"))
+	case "set-core-path":
+		return nil, d.ctrl.SetCorePath(strArg(args, "path"))
+	case "set-profile-auto-update":
+		return nil, d.ctrl.SetProfileAutoUpdate(strArg(args, "id"), boolArg(args, "enabled"))
+	case "add-remote":
+		return d.ctrl.AddRemoteProfile(strArg(args, "url"), strArg(args, "name"))
+	case "add-local":
+		return d.ctrl.AddLocalProfile(strArg(args, "path"), strArg(args, "name"))
+	case "add-manual":
+		return d.ctrl.AddManualProfile(strArg(args, "name"), strArg(args, "text"))
+	case "update-profile":
+		return d.ctrl.UpdateProfile(strArg(args, "id"))
+	case "update-all-profiles":
+		return d.ctrl.UpdateAllProfiles()
+	case "delete-profile":
+		return nil, d.ctrl.DeleteProfile(strArg(args, "id"))
+	case "select-profile":
+		return nil, d.ctrl.SelectProfile(strArg(args, "id"))
+	case "save-profile-content":
+		return nil, d.ctrl.SaveProfileContent(strArg(args, "id"), strArg(args, "text"))
+	case "rename-profile":
+		return nil, d.ctrl.RenameProfile(strArg(args, "id"), strArg(args, "name"))
+	case "export-profile":
+		return nil, d.ctrl.ExportProfile(strArg(args, "id"), strArg(args, "path"))
+	case "test-proxy":
+		return d.ctrl.TestProxy(strArg(args, "name"))
+	case "test-group":
+		return d.ctrl.TestGroup(strArg(args, "group"))
+	case "select-proxy":
+		return nil, d.ctrl.SelectProxy(strArg(args, "group"), strArg(args, "name"))
+	case "close-connection":
+		return nil, d.ctrl.CloseConnection(strArg(args, "id"))
+	case "close-all-connections":
+		return nil, d.ctrl.CloseAllConnections()
+	case "export-logs":
+		return nil, d.ctrl.ExportLogs(strArg(args, "path"))
+	case "clear-logs":
+		d.ctrl.ClearLogs()
+		return nil, nil
+	case "check-core-update":
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+		defer cancel()
+		return d.ctrl.CheckCoreUpdate(ctx)
+	case "install-core":
+		var rel core.Release
+		if raw, ok := args["release"]; ok {
+			data, _ := json.Marshal(raw)
+			_ = json.Unmarshal(data, &rel)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		return d.ctrl.InstallCore(ctx, rel)
+	case "grant-tun":
+		ctx, cancel := context.WithTimeout(context.Background(), 140*time.Second)
+		defer cancel()
+		return nil, d.ctrl.GrantTUN(ctx)
+	case "open-data-dir":
+		return nil, d.ctrl.OpenDataDir()
+	case "refresh-proxies":
+		d.ctrl.RefreshProxies()
+		return nil, nil
+	case "refresh-connections":
+		d.ctrl.RefreshConnections()
+		return nil, nil
+	case "refresh-rules":
+		d.ctrl.RefreshRules()
+		return nil, nil
+	case "refresh":
+		d.ctrl.RefreshProxies()
+		d.ctrl.RefreshConnections()
+		d.ctrl.RefreshRules()
+		return nil, nil
+	case "set-last-page":
+		return nil, d.ctrl.SetLastPage(strArg(args, "page"))
+	case "set-compact":
+		return nil, d.ctrl.SetCompact(boolArg(args, "enabled"))
+	case "set-page":
+		d.page.Store(strArg(args, "page"))
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("未知命令：%s", cmd)
+	}
+}
+
+func strArg(args map[string]any, key string) string {
+	if args == nil {
+		return ""
+	}
+	v, _ := args[key].(string)
+	return v
+}
+
+func boolArg(args map[string]any, key string) bool {
+	if args == nil {
+		return false
+	}
+	switch v := args[key].(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true" || v == "on" || v == "1"
+	case float64:
+		return v != 0
+	}
+	return false
+}
+
+func intArg(args map[string]any, key string) int {
+	if args == nil {
+		return 0
+	}
+	switch v := args[key].(type) {
+	case int:
+		return v
+	case float64:
+		return int(v)
+	case string:
+		n, _ := strconv.Atoi(v)
+		return n
+	}
+	return 0
+}

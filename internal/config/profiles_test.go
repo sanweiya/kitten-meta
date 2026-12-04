@@ -1,0 +1,139 @@
+package config
+
+import (
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+const testProfile = `proxies:
+  - name: node-a
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies: [node-a, DIRECT]
+rules:
+  - MATCH,节点选择
+`
+
+func TestValidateConfigText(t *testing.T) {
+	data, err := ValidateConfigText(testProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data["proxies"].([]any)) != 1 {
+		t.Fatalf("proxies = %#v", data["proxies"])
+	}
+	if _, err := ValidateConfigText("proxies: nope"); err == nil {
+		t.Fatal("expected list validation error")
+	}
+	if _, err := ValidateConfigText(""); err == nil {
+		t.Fatal("expected empty error")
+	}
+}
+
+func TestBase64AndSubscriptionHeaders(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte(testProfile))
+	if got := DecodeBase64IfNeeded(encoded); got != testProfile {
+		t.Fatal("base64 profile was not decoded")
+	}
+	title := base64.StdEncoding.EncodeToString([]byte("测试机场"))
+	if got := DecodeHeaderTitle(title); got != "测试机场" {
+		t.Fatalf("title = %q", got)
+	}
+	sub := ParseSubscription("upload=1024; download=2048; total=4096; expire=1700000000")
+	if sub.Upload != 1024 || sub.Download != 2048 || sub.Total != 4096 || sub.Expire != 1700000000 {
+		t.Fatalf("subscription = %+v", sub)
+	}
+}
+
+func TestProfileStoreLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	index := filepath.Join(dir, "profiles.json")
+	profilesDir := filepath.Join(dir, "profiles")
+	store, err := LoadProfiles(index, profilesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := store.All()
+	if len(all) != 1 || store.CurrentID() != all[0].ID {
+		t.Fatalf("sample profile not installed: %+v current=%q", all, store.CurrentID())
+	}
+	p, err := store.AddManual("手动", testProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetCurrent(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Rename(p.ID, "改名"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := store.Get(p.ID)
+	if got.Name != "改名" {
+		t.Fatalf("name = %q", got.Name)
+	}
+	if stats := store.Stats(p.ID); stats.Proxies != 1 || stats.Groups != 1 || stats.Rules != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	content, err := store.Content(p.ID)
+	if err != nil || content != testProfile {
+		t.Fatalf("content mismatch: %q %v", content, err)
+	}
+	if err := store.Delete(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Get(p.ID); ok {
+		t.Fatal("profile was not deleted")
+	}
+	if _, err := os.Stat(p.Path(profilesDir)); !os.IsNotExist(err) {
+		t.Fatalf("profile file still exists: %v", err)
+	}
+}
+
+func TestRemoteProfileDownloadAndUpdate(t *testing.T) {
+	body := testProfile
+	title := base64.StdEncoding.EncodeToString([]byte("测试订阅"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Profile-Title", title)
+		w.Header().Set("Subscription-Userinfo", "upload=1; download=2; total=3")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store, err := LoadProfiles(filepath.Join(dir, "profiles.json"), filepath.Join(dir, "profiles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.AddRemote(srv.URL+"/sub", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Kind != KindRemote || p.Name != "测试订阅" {
+		t.Fatalf("profile = %+v", p)
+	}
+	if p.Subscription.Total != 3 {
+		t.Fatalf("subscription = %+v", p.Subscription)
+	}
+	body = testProfile + "\n# updated\n"
+	updated, err := store.Update(p.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.UpdatedAt == 0 {
+		t.Fatal("UpdatedAt not set")
+	}
+	content, _ := store.Content(p.ID)
+	if content != body {
+		t.Fatalf("updated content mismatch")
+	}
+}

@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Kitten Meta
+Name[zh_CN]=Kitten Meta 代理控制台
+GenericName=mihomo proxy console
+GenericName[zh_CN]=mihomo 代理控制台
+Comment=mihomo proxy console with a separate system tray
+Comment[zh_CN]=带独立系统托盘的 mihomo 代理控制台
+Exec=kitten-meta --desktop
+Icon=kitten-meta
+Terminal=false
+Categories=Network;
+Keywords=proxy;clash;mihomo;vpn;tui;订阅;代理;
+StartupNotify=false
+Actions=OpenSettings;
+
+[Desktop Action OpenSettings]
+Name=打开设置
+Name[zh_CN]=打开设置
+Exec=kitten-meta --desktop --page=settings

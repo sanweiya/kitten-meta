@@ -1,0 +1,802 @@
+package config
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cx/kitten-meta/internal/atomicfile"
+	"github.com/cx/kitten-meta/internal/netutil"
+	"gopkg.in/yaml.v3"
+)
+
+// Profile kinds.
+const (
+	KindRemote = "remote"
+	KindLocal  = "local"
+	KindManual = "manual"
+)
+
+// SampleProfile is installed on first run. It is deliberately geodata-free so
+// the core can start even in an offline environment.
+const SampleProfile = `# Kitten Meta 示例配置
+# 在「订阅」页按 n 导入机场订阅或本地 YAML 后即可使用。
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+
+proxies: []
+
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - DIRECT
+
+rules:
+  - DOMAIN-SUFFIX,local,DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,cn,DIRECT
+  - MATCH,节点选择
+`
+
+// Subscription is the quota information advertised by a subscription server.
+type Subscription struct {
+	Upload   int64 `json:"upload"`
+	Download int64 `json:"download"`
+	Total    int64 `json:"total"`
+	Expire   int64 `json:"expire"`
+}
+
+// Profile is one stored configuration.
+type Profile struct {
+	ID           string       `json:"id"`
+	Name         string       `json:"name"`
+	Kind         string       `json:"kind"`
+	URL          string       `json:"url,omitempty"`
+	CreatedAt    int64        `json:"created_at"`
+	UpdatedAt    int64        `json:"updated_at"`
+	Subscription Subscription `json:"subscription,omitempty"`
+	Order        int          `json:"order"`
+	AutoUpdate   bool         `json:"auto_update"`
+}
+
+// KindLabel is the Chinese display name.
+func (p Profile) KindLabel() string {
+	switch p.Kind {
+	case KindRemote:
+		return "订阅"
+	case KindLocal:
+		return "本地"
+	default:
+		return "手动"
+	}
+}
+
+// Path returns the YAML file for the profile.
+func (p Profile) Path(dir string) string { return filepath.Join(dir, p.ID+".yaml") }
+
+// Stats summarizes a profile without starting the core.
+type Stats struct {
+	Proxies   int `json:"proxies"`
+	Groups    int `json:"groups"`
+	Rules     int `json:"rules"`
+	Providers int `json:"providers"`
+}
+
+// ProfileError is a user-facing profile problem.
+type ProfileError struct{ Message string }
+
+func (e *ProfileError) Error() string { return e.Message }
+
+func profileErr(format string, args ...any) error {
+	return &ProfileError{Message: fmt.Sprintf(format, args...)}
+}
+
+type profileIndex struct {
+	Version int       `json:"version"`
+	Current string    `json:"current"`
+	Items   []Profile `json:"items"`
+}
+
+type cachedData struct {
+	modTime int64
+	size    int64
+	data    map[string]any
+}
+
+// Store manages profiles and their current selection.
+type ProfileStore struct {
+	mu       sync.RWMutex
+	index    string
+	dir      string
+	profiles []Profile
+	current  string
+	cache    map[string]cachedData
+}
+
+// LoadProfiles opens the profile index, installing a sample on first run.
+func LoadProfiles(indexPath, dir string) (*ProfileStore, error) {
+	s := &ProfileStore{index: indexPath, dir: dir, cache: map[string]cachedData{}}
+	existed := false
+	if data, err := os.ReadFile(indexPath); err == nil {
+		existed = true
+		var idx profileIndex
+		if err := json.Unmarshal(data, &idx); err != nil {
+			return nil, fmt.Errorf("读取订阅索引：%w", err)
+		}
+		s.profiles = idx.Items
+		for i := range s.profiles {
+			s.profiles[i].Name = cleanName(s.profiles[i].Name, "未命名配置")
+		}
+		s.current = idx.Current
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取订阅索引：%w", err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	if len(s.profiles) == 0 && !existed {
+		p, err := s.addManualLocked("本地直连", SampleProfile)
+		if err != nil {
+			return nil, err
+		}
+		s.current = p.ID
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
+	}
+	if len(s.profiles) > 0 && s.findLocked(s.current) == nil {
+		s.current = s.profiles[0].ID
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// All returns profiles sorted by order.
+func (s *ProfileStore) All() []Profile {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := append([]Profile(nil), s.profiles...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Order == out[j].Order {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].Order < out[j].Order
+	})
+	return out
+}
+
+// Get returns one profile.
+func (s *ProfileStore) Get(id string) (Profile, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.profiles {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return Profile{}, false
+}
+
+// Current returns the selected profile.
+func (s *ProfileStore) Current() (Profile, bool) {
+	s.mu.RLock()
+	id := s.current
+	s.mu.RUnlock()
+	return s.Get(id)
+}
+
+// CurrentID returns the selected profile id.
+func (s *ProfileStore) CurrentID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.current
+}
+
+// SetCurrent selects a profile.
+func (s *ProfileStore) SetCurrent(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.findLocked(id) == nil {
+		return profileErr("配置不存在")
+	}
+	s.current = id
+	return s.saveLocked()
+}
+
+func (s *ProfileStore) findLocked(id string) *Profile {
+	for i := range s.profiles {
+		if s.profiles[i].ID == id {
+			return &s.profiles[i]
+		}
+	}
+	return nil
+}
+
+func (s *ProfileStore) nextOrderLocked() int {
+	max := -1
+	for _, p := range s.profiles {
+		if p.Order > max {
+			max = p.Order
+		}
+	}
+	return max + 1
+}
+
+func (s *ProfileStore) uniqueNameLocked(name string) string {
+	existing := map[string]bool{}
+	for _, p := range s.profiles {
+		existing[p.Name] = true
+	}
+	if !existing[name] {
+		return name
+	}
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s (%d)", name, i)
+		if !existing[candidate] {
+			return candidate
+		}
+	}
+}
+
+func (s *ProfileStore) addManualLocked(name, text string) (Profile, error) {
+	data, err := ValidateConfigText(text)
+	if err != nil {
+		return Profile{}, err
+	}
+	_ = data
+	p := Profile{
+		ID:         newID(),
+		Name:       s.uniqueNameLocked(cleanName(name, "手动配置")),
+		Kind:       KindManual,
+		CreatedAt:  time.Now().Unix(),
+		UpdatedAt:  time.Now().Unix(),
+		Order:      s.nextOrderLocked(),
+		AutoUpdate: true,
+	}
+	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
+		return Profile{}, err
+	}
+	s.profiles = append(s.profiles, p)
+	if s.current == "" {
+		s.current = p.ID
+	}
+	return p, nil
+}
+
+// AddManual creates a profile from YAML text.
+func (s *ProfileStore) AddManual(name, text string) (Profile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, err := s.addManualLocked(name, text)
+	if err != nil {
+		return Profile{}, err
+	}
+	if err := s.saveLocked(); err != nil {
+		return Profile{}, err
+	}
+	return p, nil
+}
+
+// AddRemote downloads a subscription and stores the decoded YAML.
+func (s *ProfileStore) AddRemote(rawURL, name string, proxyPort int) (Profile, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return Profile{}, profileErr("请输入有效的订阅链接（http/https）")
+	}
+	text, headers, err := netutil.FetchText(context.Background(), rawURL, map[string]string{
+		"Accept": "text/yaml, application/yaml, text/plain, */*",
+	}, proxyPort, 24<<20)
+	if err != nil {
+		return Profile{}, profileErr("下载订阅失败：%s", err)
+	}
+	text = DecodeBase64IfNeeded(text)
+	if _, err := ValidateConfigText(text); err != nil {
+		return Profile{}, err
+	}
+	title := DecodeHeaderTitle(headers.Get("Profile-Title"))
+	if title == "" {
+		title = strings.TrimSpace(name)
+	}
+	if title == "" {
+		title = u.Hostname()
+		if stem := path.Base(u.Path); stem != "" && stem != "." && stem != "/" && stem != "download" && stem != "sub" {
+			title = title + " · " + strings.TrimSuffix(stem, path.Ext(stem))
+		}
+	}
+	p := Profile{
+		ID:           newID(),
+		Name:         cleanName(title, "远程订阅"),
+		Kind:         KindRemote,
+		URL:          rawURL,
+		CreatedAt:    time.Now().Unix(),
+		UpdatedAt:    time.Now().Unix(),
+		Subscription: ParseSubscription(headers.Get("Subscription-Userinfo")),
+		AutoUpdate:   true,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p.Name = s.uniqueNameLocked(p.Name)
+	p.Order = s.nextOrderLocked()
+	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
+		return Profile{}, err
+	}
+	s.profiles = append(s.profiles, p)
+	if s.current == "" {
+		s.current = p.ID
+	}
+	if err := s.saveLocked(); err != nil {
+		return Profile{}, err
+	}
+	return p, nil
+}
+
+// AddLocalFile imports a YAML file.
+func (s *ProfileStore) AddLocalFile(source, name string) (Profile, error) {
+	source = ExpandPath(source)
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return Profile{}, profileErr("无法读取文件：%s", err)
+	}
+	text := string(data)
+	if _, err := ValidateConfigText(text); err != nil {
+		return Profile{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	base := strings.TrimSuffix(filepath.Base(source), filepath.Ext(source))
+	if strings.TrimSpace(name) != "" {
+		base = name
+	}
+	p := Profile{
+		ID:         newID(),
+		Name:       s.uniqueNameLocked(cleanName(base, "本地配置")),
+		Kind:       KindLocal,
+		CreatedAt:  time.Now().Unix(),
+		UpdatedAt:  time.Now().Unix(),
+		Order:      s.nextOrderLocked(),
+		AutoUpdate: true,
+	}
+	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
+		return Profile{}, err
+	}
+	s.profiles = append(s.profiles, p)
+	if s.current == "" {
+		s.current = p.ID
+	}
+	if err := s.saveLocked(); err != nil {
+		return Profile{}, err
+	}
+	return p, nil
+}
+
+// Update re-downloads a remote profile.
+func (s *ProfileStore) Update(id string, proxyPort int) (Profile, error) {
+	p, ok := s.Get(id)
+	if !ok {
+		return Profile{}, profileErr("配置不存在")
+	}
+	if p.Kind != KindRemote || p.URL == "" {
+		return Profile{}, profileErr("本地配置无需从网络更新")
+	}
+	text, headers, err := netutil.FetchText(context.Background(), p.URL, map[string]string{
+		"Accept": "text/yaml, application/yaml, text/plain, */*",
+	}, proxyPort, 24<<20)
+	if err != nil {
+		return Profile{}, profileErr("下载订阅失败：%s", err)
+	}
+	text = DecodeBase64IfNeeded(text)
+	if _, err := ValidateConfigText(text); err != nil {
+		return Profile{}, err
+	}
+	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
+		return Profile{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item := s.findLocked(id)
+	if item == nil {
+		return Profile{}, profileErr("配置不存在")
+	}
+	item.UpdatedAt = time.Now().Unix()
+	if sub := ParseSubscription(headers.Get("Subscription-Userinfo")); sub != (Subscription{}) {
+		item.Subscription = sub
+	}
+	if title := DecodeHeaderTitle(headers.Get("Profile-Title")); title != "" {
+		item.Name = cleanName(title, item.Name)
+	}
+	if err := s.saveLocked(); err != nil {
+		return Profile{}, err
+	}
+	return *item, nil
+}
+
+// SaveContent replaces a profile's YAML.
+func (s *ProfileStore) SaveContent(id, text string) error {
+	if _, err := ValidateConfigText(text); err != nil {
+		return err
+	}
+	p, ok := s.Get(id)
+	if !ok {
+		return profileErr("配置不存在")
+	}
+	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if item := s.findLocked(id); item != nil {
+		item.UpdatedAt = time.Now().Unix()
+	}
+	return s.saveLocked()
+}
+
+// SetAutoUpdate toggles automatic updates for one profile.
+func (s *ProfileStore) SetAutoUpdate(id string, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.findLocked(id)
+	if p == nil {
+		return profileErr("配置不存在")
+	}
+	p.AutoUpdate = enabled
+	return s.saveLocked()
+}
+
+// Rename changes a profile's display name.
+func (s *ProfileStore) Rename(id, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return profileErr("名称不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.findLocked(id)
+	if p == nil {
+		return profileErr("配置不存在")
+	}
+	p.Name = s.uniqueNameLocked(cleanName(name, p.Name))
+	return s.saveLocked()
+}
+
+// Delete removes a profile and its YAML file.
+func (s *ProfileStore) Delete(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.findLocked(id)
+	if p == nil {
+		return nil
+	}
+	s.profiles = slicesDelete(s.profiles, id)
+	if s.current == id {
+		if len(s.profiles) > 0 {
+			s.current = s.profiles[0].ID
+		} else {
+			s.current = ""
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return err
+	}
+	_ = os.Remove(p.Path(s.dir))
+	return nil
+}
+
+// Content returns the raw YAML.
+func (s *ProfileStore) Content(id string) (string, error) {
+	p, ok := s.Get(id)
+	if !ok {
+		return "", profileErr("配置不存在")
+	}
+	data, err := os.ReadFile(p.Path(s.dir))
+	if err != nil {
+		return "", profileErr("无法读取配置：%s", err)
+	}
+	return string(data), nil
+}
+
+// Data returns a deep copy of the parsed YAML.
+func (s *ProfileStore) Data(id string) (map[string]any, error) {
+	p, ok := s.Get(id)
+	if !ok {
+		return nil, profileErr("配置不存在")
+	}
+	file := p.Path(s.dir)
+	st, err := os.Stat(file)
+	if err != nil {
+		return nil, profileErr("无法读取配置：%s", err)
+	}
+	s.mu.RLock()
+	cached, found := s.cache[file]
+	s.mu.RUnlock()
+	if found && cached.modTime == st.ModTime().UnixNano() && cached.size == st.Size() {
+		return deepCopyMap(cached.data), nil
+	}
+	text, err := os.ReadFile(file)
+	if err != nil {
+		return nil, profileErr("无法读取配置：%s", err)
+	}
+	data, err := ValidateConfigText(string(text))
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if len(s.cache) > 12 {
+		s.cache = map[string]cachedData{}
+	}
+	s.cache[file] = cachedData{modTime: st.ModTime().UnixNano(), size: st.Size(), data: deepCopyMap(data)}
+	s.mu.Unlock()
+	return data, nil
+}
+
+// Stats counts proxies, groups, rules and providers.
+func (s *ProfileStore) Stats(id string) Stats {
+	data, err := s.Data(id)
+	if err != nil {
+		return Stats{}
+	}
+	return Stats{
+		Proxies:   len(asSlice(data["proxies"])),
+		Groups:    len(asSlice(data["proxy-groups"])),
+		Rules:     len(asSlice(data["rules"])),
+		Providers: len(asMap(data["proxy-providers"])),
+	}
+}
+
+// DueForUpdate returns remote profiles older than the interval.
+func (s *ProfileStore) DueForUpdate(intervalHours int) []Profile {
+	if intervalHours < 1 {
+		intervalHours = 1
+	}
+	cutoff := time.Now().Add(-time.Duration(intervalHours) * time.Hour).Unix()
+	var out []Profile
+	for _, p := range s.All() {
+		if p.Kind == KindRemote && p.AutoUpdate && p.UpdatedAt < cutoff {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Export copies the profile YAML to destination.
+func (s *ProfileStore) Export(id, destination string) error {
+	text, err := s.Content(id)
+	if err != nil {
+		return err
+	}
+	return atomicfile.WriteFile(destination, []byte(text), 0o600)
+}
+
+// Path returns a profile file path.
+func (s *ProfileStore) Path(id string) (string, error) {
+	p, ok := s.Get(id)
+	if !ok {
+		return "", profileErr("配置不存在")
+	}
+	return p.Path(s.dir), nil
+}
+
+func (s *ProfileStore) saveLocked() error {
+	idx := profileIndex{Version: 1, Current: s.current, Items: s.profiles}
+	data, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicfile.WriteFile(s.index, append(data, '\n'), 0o600)
+}
+
+// ValidateConfigText decodes and validates a mihomo profile.
+func ValidateConfigText(text string) (map[string]any, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, profileErr("配置内容为空")
+	}
+	if len(text) > 24<<20 {
+		return nil, profileErr("配置文件超过 24 MB")
+	}
+	text = DecodeBase64IfNeeded(text)
+	var data map[string]any
+	if err := yaml.Unmarshal([]byte(text), &data); err != nil {
+		msg := strings.SplitN(err.Error(), "\n", 2)[0]
+		return nil, profileErr("YAML 解析失败：%s", msg)
+	}
+	if data == nil {
+		return nil, profileErr("配置根节点必须是 YAML 映射")
+	}
+	if _, ok := data["proxies"]; !ok {
+		if _, ok := data["proxy-groups"]; !ok {
+			if _, ok := data["rules"]; !ok {
+				if _, ok := data["proxy-providers"]; !ok {
+					return nil, profileErr("没有找到 proxies、proxy-groups 或 rules 字段")
+				}
+			}
+		}
+	}
+	for _, key := range []string{"proxies", "proxy-groups", "rules"} {
+		if v, ok := data[key]; ok && v != nil {
+			if _, ok := v.([]any); !ok {
+				return nil, profileErr("%s 必须是列表", key)
+			}
+		}
+	}
+	return data, nil
+}
+
+// DecodeBase64IfNeeded accepts subscriptions that return base64 YAML.
+func DecodeBase64IfNeeded(text string) string {
+	compact := strings.Join(strings.Fields(text), "")
+	if len(compact) < 32 || strings.Contains(text, "proxies:") || strings.Contains(text, "proxy-groups:") {
+		return text
+	}
+	decoded, ok := decodeBase64(compact)
+	if !ok {
+		return text
+	}
+	s := string(decoded)
+	if strings.Contains(s, "proxies:") || strings.Contains(s, "proxy-groups:") {
+		return s
+	}
+	return text
+}
+
+// DecodeHeaderTitle decodes a base64 Profile-Title header, or returns it as-is.
+func DecodeHeaderTitle(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(value), "base64:") {
+		value = strings.TrimSpace(value[len("base64:"):])
+	}
+	if decoded, ok := decodeBase64(value); ok {
+		s := strings.TrimSpace(string(decoded))
+		if printable(s) {
+			return s
+		}
+	}
+	return value
+}
+
+func decodeBase64(value string) ([]byte, bool) {
+	value = strings.TrimSpace(value)
+	value = strings.ReplaceAll(value, "\n", "")
+	value = strings.ReplaceAll(value, "\r", "")
+	encodings := []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding}
+	for _, enc := range encodings {
+		if decoded, err := enc.DecodeString(value + strings.Repeat("=", (4-len(value)%4)%4)); err == nil {
+			return decoded, true
+		}
+	}
+	return nil, false
+}
+
+// ParseSubscription parses the Subscription-Userinfo header.
+func ParseSubscription(value string) Subscription {
+	var sub Subscription
+	for _, part := range strings.Split(value, ";") {
+		key, raw, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil {
+			continue
+		}
+		n := int64(f)
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "upload":
+			sub.Upload = n
+		case "download":
+			sub.Download = n
+		case "total":
+			sub.Total = n
+		case "expire":
+			sub.Expire = n
+		}
+	}
+	return sub
+}
+
+func printable(s string) bool {
+	for _, r := range s {
+		if r < 0x20 && r != '\n' && r != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanName(name, fallback string) string {
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return ' '
+		}
+		return r
+	}, name)
+	name = strings.Join(strings.Fields(name), " ")
+	if name == "" {
+		name = fallback
+	}
+	r := []rune(name)
+	if len(r) > 80 {
+		name = string(r[:80])
+	}
+	return name
+}
+
+func newID() string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+func slicesDelete(in []Profile, id string) []Profile {
+	out := in[:0]
+	for _, p := range in {
+		if p.ID != id {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func asSlice(v any) []any {
+	if s, ok := v.([]any); ok {
+		return s
+	}
+	return nil
+}
+
+func asMap(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return nil
+}
+
+func deepCopyMap(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = deepCopyValue(v)
+	}
+	return out
+}
+
+func deepCopyValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		return deepCopyMap(t)
+	case []any:
+		out := make([]any, len(t))
+		for i := range t {
+			out[i] = deepCopyValue(t[i])
+		}
+		return out
+	default:
+		return v
+	}
+}

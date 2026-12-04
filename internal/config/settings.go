@@ -1,0 +1,222 @@
+// Package config implements persistent settings and subscription profiles.
+package config
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/cx/kitten-meta/internal/atomicfile"
+)
+
+const DefaultTestURL = "https://www.gstatic.com/generate_204"
+
+// Settings is the on-disk application configuration.
+type Settings struct {
+	CorePath string `json:"core_path"`
+
+	APIPort   int    `json:"api_port"`
+	APISecret string `json:"api_secret"`
+	MixedPort int    `json:"mixed_port"`
+	Mode      string `json:"mode"`
+	LogLevel  string `json:"log_level"`
+	AllowLAN  bool   `json:"allow_lan"`
+	IPv6      bool   `json:"ipv6"`
+	TUN       bool   `json:"tun"`
+	TUNStack  string `json:"tun_stack"`
+	TestURL   string `json:"test_url"`
+
+	AutoStart      bool `json:"auto_start"`
+	AutoStartCore  bool `json:"auto_start_core"`
+	ShowTray       bool `json:"show_tray"`
+	SilentStart    bool `json:"silent_start"`
+	StopCoreOnQuit bool `json:"stop_core_on_quit"`
+
+	AutoUpdateProfiles    bool  `json:"auto_update_profiles"`
+	UpdateIntervalHours   int   `json:"update_interval_hours"`
+	LastProfileUpdateAt   int64 `json:"last_profile_update_check"`
+	SystemProxyPreference bool  `json:"system_proxy"`
+	Onboarded             bool  `json:"onboarded"`
+
+	// UI preferences are persisted but never trigger a core restart.
+	LastPage string `json:"last_page"`
+	Compact  bool   `json:"compact"`
+}
+
+// Defaults returns a fully populated settings value.
+func Defaults() Settings {
+	return Settings{
+		APIPort:               19098,
+		APISecret:             newSecret(),
+		MixedPort:             7900,
+		Mode:                  "rule",
+		LogLevel:              "info",
+		TUNStack:              "mixed",
+		TestURL:               DefaultTestURL,
+		ShowTray:              true,
+		StopCoreOnQuit:        true,
+		AutoUpdateProfiles:    true,
+		UpdateIntervalHours:   24,
+		SystemProxyPreference: false,
+		LastPage:              "overview",
+	}
+}
+
+func newSecret() string {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "kitten-meta-local"
+	}
+	return base64.RawURLEncoding.EncodeToString(buf)
+}
+
+// Store is a concurrency-safe settings holder.
+type SettingsStore struct {
+	mu   sync.RWMutex
+	path string
+	s    Settings
+}
+
+// Load reads settings from path, creating defaults on first run.
+func LoadSettings(path string) (*SettingsStore, error) {
+	st := &SettingsStore{path: path, s: Defaults()}
+	if data, err := os.ReadFile(path); err == nil {
+		// Start from defaults so newly added fields keep sensible values when
+		// an older settings file does not contain them.
+		if err := json.Unmarshal(data, &st.s); err != nil {
+			return nil, fmt.Errorf("读取设置 %s: %w", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取设置 %s: %w", path, err)
+	}
+	if st.s.APISecret == "" {
+		st.s.APISecret = newSecret()
+	}
+	if err := st.s.Validate(); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if err := st.Save(); err != nil {
+			return nil, err
+		}
+	}
+	return st, nil
+}
+
+// Validate checks ranges and enumerations.
+func (s Settings) Validate() error {
+	if s.MixedPort < 1024 || s.MixedPort > 65535 {
+		return fmt.Errorf("混合代理端口需在 1024–65535 之间")
+	}
+	if s.APIPort < 1024 || s.APIPort > 65535 {
+		return fmt.Errorf("控制器端口需在 1024–65535 之间")
+	}
+	if s.MixedPort == s.APIPort {
+		return fmt.Errorf("混合代理端口与控制器端口不能相同")
+	}
+	switch s.Mode {
+	case "rule", "global", "direct":
+	default:
+		return fmt.Errorf("未知代理模式 %q", s.Mode)
+	}
+	switch s.LogLevel {
+	case "silent", "error", "warning", "info", "debug":
+	default:
+		return fmt.Errorf("未知日志级别 %q", s.LogLevel)
+	}
+	switch s.TUNStack {
+	case "mixed", "gvisor", "system":
+	default:
+		return fmt.Errorf("未知 TUN 栈 %q", s.TUNStack)
+	}
+	u, err := url.Parse(s.TestURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("延迟测试地址必须是 http/https URL")
+	}
+	if s.UpdateIntervalHours < 1 || s.UpdateIntervalHours > 720 {
+		return fmt.Errorf("订阅更新间隔需在 1–720 小时之间")
+	}
+	return nil
+}
+
+// Snapshot returns a copy.
+func (st *SettingsStore) Snapshot() Settings {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	return st.s
+}
+
+// Path returns the settings file path.
+func (st *SettingsStore) Path() string { return st.path }
+
+// Save persists the current settings atomically.
+func (st *SettingsStore) Save() error {
+	st.mu.RLock()
+	data, err := json.MarshalIndent(st.s, "", "  ")
+	path := st.path
+	st.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	return atomicfile.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+// Update mutates settings, validates, and saves. The mutation is rolled back
+// when validation or writing fails.
+func (st *SettingsStore) Update(fn func(*Settings)) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	next := st.s
+	fn(&next)
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.WriteFile(st.path, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	st.s = next
+	return nil
+}
+
+// Set is a typed convenience for a single field update.
+func (st *SettingsStore) Set(fn func(*Settings)) error { return st.Update(fn) }
+
+// RestartRequired reports whether a core restart is needed to apply changes.
+func RestartRequired(old, next Settings) bool {
+	return old.MixedPort != next.MixedPort ||
+		old.APIPort != next.APIPort ||
+		old.APISecret != next.APISecret ||
+		old.Mode != next.Mode ||
+		old.LogLevel != next.LogLevel ||
+		old.AllowLAN != next.AllowLAN ||
+		old.IPv6 != next.IPv6 ||
+		old.TUN != next.TUN ||
+		old.TUNStack != next.TUNStack ||
+		old.CorePath != next.CorePath
+}
+
+// ExpandPath expands ~ and environment variables in a user-supplied path.
+func ExpandPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = os.ExpandEnv(p)
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, strings.TrimPrefix(p, "~/"))
+		}
+	}
+	return filepath.Clean(p)
+}

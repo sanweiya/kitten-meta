@@ -1,0 +1,94 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadSettingsDefaultsAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	st, err := LoadSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := st.Snapshot()
+	if s.MixedPort != 7900 || s.APIPort != 19098 || s.Mode != "rule" {
+		t.Fatalf("unexpected defaults: %+v", s)
+	}
+	if s.APISecret == "" {
+		t.Fatal("API secret must be generated")
+	}
+	if s.SilentStart {
+		t.Fatal("silent start must default to off")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("settings mode = %o", info.Mode().Perm())
+	}
+
+	if err := st.Update(func(s *Settings) { s.MixedPort = 7999; s.Mode = "global"; s.SilentStart = true }); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Snapshot().MixedPort; got != 7999 {
+		t.Fatalf("MixedPort = %d", got)
+	}
+	if got := reloaded.Snapshot().Mode; got != "global" {
+		t.Fatalf("Mode = %q", got)
+	}
+	if !reloaded.Snapshot().SilentStart {
+		t.Fatal("SilentStart was not persisted")
+	}
+}
+
+func TestSettingsValidationDoesNotPersist(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	st, err := LoadSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Update(func(s *Settings) { s.MixedPort = 80 }); err == nil {
+		t.Fatal("expected port validation error")
+	}
+	if got := st.Snapshot().MixedPort; got != 7900 {
+		t.Fatalf("invalid update mutated state: %d", got)
+	}
+	reloaded, _ := LoadSettings(path)
+	if got := reloaded.Snapshot().MixedPort; got != 7900 {
+		t.Fatalf("invalid update persisted: %d", got)
+	}
+}
+
+func TestRestartRequired(t *testing.T) {
+	base := Defaults()
+	if RestartRequired(base, base) {
+		t.Fatal("identical settings must not require restart")
+	}
+	next := base
+	next.MixedPort = 7999
+	if !RestartRequired(base, next) {
+		t.Fatal("port change must require restart")
+	}
+	next = base
+	next.AutoStartCore = true
+	if RestartRequired(base, next) {
+		t.Fatal("auto-start must not require restart")
+	}
+}
+
+func TestExpandPath(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	got := ExpandPath("~/x")
+	if got != filepath.Join(home, "x") {
+		t.Fatalf("ExpandPath = %q", got)
+	}
+}

@@ -1,0 +1,102 @@
+package system
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Notify sends a desktop notification, silently ignoring environments without
+// a notification daemon.
+func Notify(title, body string) {
+	if _, err := exec.LookPath("notify-send"); err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	args := []string{"-a", "Kitten Meta", "-i", "kitten-meta", title}
+	if body != "" {
+		args = append(args, body)
+	}
+	_ = exec.CommandContext(ctx, "notify-send", args...).Run()
+}
+
+// ActivateWindow tries to raise the terminal window running the TUI.
+func ActivateWindow() bool {
+	if _, err := exec.LookPath("wmctrl"); err != nil {
+		return false
+	}
+	for _, title := range []string{"Kitten Meta", "kitten-meta"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := exec.CommandContext(ctx, "wmctrl", "-a", title).Run()
+		cancel()
+		if err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// OpenURI opens a URL with the desktop's default handler.
+func OpenURI(uri string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "xdg-open", uri).Start()
+}
+
+// OpenPath opens a file or directory.
+func OpenPath(path string) error { return OpenURI(path) }
+
+// TerminalHint returns a command that can launch the TUI in a terminal.
+func TerminalHint() string {
+	for _, term := range []string{"x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "kitty", "alacritty", "xterm"} {
+		if p, err := exec.LookPath(term); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// LaunchTerminal starts a terminal emulator running bin with the given
+// arguments. It is used when a desktop shortcut wants the TUI but the .desktop
+// entry itself has Terminal=false (so silent start can avoid a stray window).
+func LaunchTerminal(bin string, args ...string) error {
+	term := TerminalHint()
+	if term == "" {
+		return fmt.Errorf("没有找到可用的终端模拟器")
+	}
+	base := filepath.Base(term)
+	if resolved, err := filepath.EvalSymlinks(term); err == nil {
+		base = filepath.Base(resolved)
+	}
+	var cmdArgs []string
+	switch base {
+	case "gnome-terminal":
+		cmdArgs = append([]string{"--title=Kitten Meta", "--", bin}, args...)
+	case "xfce4-terminal":
+		cmdArgs = append([]string{"--title=Kitten Meta", "-x", bin}, args...)
+	case "konsole":
+		cmdArgs = append([]string{"-p", "tabtitle=Kitten Meta", "-e", bin}, args...)
+	default:
+		cmdArgs = append([]string{"-e", bin}, args...)
+	}
+	cmd := exec.Command(term, cmdArgs...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动终端失败：%w", err)
+	}
+	return nil
+}
+
+// SessionType reports x11/wayland/tty.
+func SessionType() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "sh", "-c", `printf %s "${XDG_SESSION_TYPE:-unknown}"`).Output()
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(out))
+}
