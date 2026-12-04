@@ -41,6 +41,10 @@ type execEditorMsg struct {
 	id   string
 }
 type refreshedMsg struct{}
+type reconcileMsg struct {
+	settings config.Settings
+	snap     controller.Snapshot
+}
 type profilePreviewMsg struct {
 	id    string
 	lines []string
@@ -142,6 +146,16 @@ func (m *Model) setShowTrayCmd(enabled bool) tea.Cmd {
 	m.busy = "设置托盘"
 	return func() tea.Msg {
 		return actionDoneMsg{label: "设置托盘", err: m.ctrl.SetShowTray(enabled)}
+	}
+}
+
+// reconcileCmd re-reads the authoritative settings and snapshot after an
+// action. It is a safety net for lost/throttled event frames: a successful
+// action must never leave the visible row stuck on the old value.
+func (m *Model) reconcileCmd() tea.Cmd {
+	ctrl := m.ctrl
+	return func() tea.Msg {
+		return reconcileMsg{settings: ctrl.Settings(), snap: ctrl.Snapshot()}
 	}
 }
 

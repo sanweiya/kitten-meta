@@ -73,12 +73,12 @@ func LaunchTerminal(bin string, args ...string) error {
 		base = filepath.Base(resolved)
 	}
 	var cmdArgs []string
-	switch base {
-	case "gnome-terminal":
+	switch {
+	case strings.HasPrefix(base, "gnome-terminal"):
 		cmdArgs = append([]string{"--title=Kitten Meta", "--", bin}, args...)
-	case "xfce4-terminal":
+	case strings.HasPrefix(base, "xfce4-terminal"):
 		cmdArgs = append([]string{"--title=Kitten Meta", "-x", bin}, args...)
-	case "konsole":
+	case strings.HasPrefix(base, "konsole"):
 		cmdArgs = append([]string{"-p", "tabtitle=Kitten Meta", "-e", bin}, args...)
 	default:
 		cmdArgs = append([]string{"-e", bin}, args...)

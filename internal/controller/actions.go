@@ -325,12 +325,8 @@ func (c *Controller) SetShowTray(enabled bool) error {
 // SetSilentStart controls what a desktop shortcut does: only start the
 // daemon/tray, or also open the TUI in a terminal.
 func (c *Controller) SetSilentStart(enabled bool) error {
-	return c.settings.Set(func(s *config.Settings) { s.SilentStart = enabled })
-}
-
-// SaveUIPreference persists a UI-only preference.
-func (c *Controller) SaveUIPreference(fn func(*config.Settings)) error {
-	return c.settings.Set(fn)
+	_, err := c.ApplySettings(func(s *config.Settings) { s.SilentStart = enabled })
+	return err
 }
 
 // LastProfileUpdate returns a humanized timestamp.

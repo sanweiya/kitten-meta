@@ -71,6 +71,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.setToast("success", msg.label+"完成")
 		}
+		return m, m.reconcileCmd()
+	case reconcileMsg:
+		m.settings = msg.settings
+		m.snap = msg.snap
+		m.compact = msg.settings.Compact || m.width < 78
 		return m, nil
 	case coreUpdateMsg:
 		m.busy = ""
