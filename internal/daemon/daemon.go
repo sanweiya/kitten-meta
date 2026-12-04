@@ -258,9 +258,10 @@ func (d *Daemon) handle(cmd string, args map[string]any) (any, error) {
 		return nil, nil
 	case ipc.CmdShow:
 		if d.server.HasRole("tui") {
-			if !system.ActivateWindow() {
-				system.Notify("Kitten Meta", "TUI 已在终端中运行")
-			}
+			// The TUI is already open; just try to raise it. Do not post a
+			// desktop notification here: clicking "显示" repeatedly must not
+			// produce a pile of notifications.
+			system.ActivateWindow()
 			return nil, nil
 		}
 		launchTUI("")
@@ -274,9 +275,7 @@ func (d *Daemon) handle(cmd string, args map[string]any) (any, error) {
 		data, _ := json.Marshal(page)
 		d.server.BroadcastEvent(ipc.Event{Type: "navigate", Data: data})
 		if d.server.HasRole("tui") {
-			if !system.ActivateWindow() {
-				system.Notify("Kitten Meta", "TUI 已在终端中运行")
-			}
+			system.ActivateWindow()
 			return nil, nil
 		}
 		launchTUI(page)

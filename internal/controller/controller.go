@@ -489,7 +489,6 @@ func (c *Controller) SetMode(mode string) error {
 	c.emit(EventMode, mode)
 	c.emit(EventSettings, c.Settings())
 	c.emit(EventState, c.Snapshot())
-	c.toast("success", "代理模式已切换为"+modeLabel(mode))
 	return nil
 }
 
@@ -505,7 +504,7 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 				return err
 			}
 		}
-		msg, err := c.systemProxy.Apply(s.MixedPort)
+		_, err := c.systemProxy.Apply(s.MixedPort)
 		if err != nil {
 			_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
 			c.mu.Lock()
@@ -519,9 +518,8 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 		c.mu.Lock()
 		c.proxyActive = true
 		c.mu.Unlock()
-		c.toast("success", msg)
 	} else {
-		msg, err := c.systemProxy.Disable()
+		_, err := c.systemProxy.Disable()
 		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
 		c.mu.Lock()
 		c.proxyActive = false
@@ -531,7 +529,6 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 			c.emit(EventState, c.Snapshot())
 			return actionErr("%s", err)
 		}
-		c.toast("info", msg)
 	}
 	c.emit(EventSettings, c.Settings())
 	c.emit(EventState, c.Snapshot())
@@ -663,7 +660,6 @@ func (c *Controller) SetAutostart(enabled bool, execPath string) error {
 		return err
 	}
 	c.emit(EventSettings, c.Settings())
-	c.toast("success", map[bool]string{true: "已开启开机启动", false: "已关闭开机启动"}[enabled])
 	return nil
 }
 
@@ -920,17 +916,6 @@ func pickCurrentProxy(proxies map[string]mihomo.Proxy) (string, string) {
 		return "GLOBAL", g.Now
 	}
 	return "", ""
-}
-
-func modeLabel(mode string) string {
-	switch mode {
-	case "global":
-		return "全局模式"
-	case "direct":
-		return "直连模式"
-	default:
-		return "规则模式"
-	}
 }
 
 func max64(a, b int64) int64 {

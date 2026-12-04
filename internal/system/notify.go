@@ -10,7 +10,9 @@ import (
 )
 
 // Notify sends a desktop notification, silently ignoring environments without
-// a notification daemon.
+// a notification daemon. Use it sparingly: only for failures or for results
+// the user cannot see elsewhere. Routine toggles belong in the UI state, not
+// in the notification tray.
 func Notify(title, body string) {
 	if _, err := exec.LookPath("notify-send"); err != nil {
 		return

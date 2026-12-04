@@ -282,10 +282,14 @@ func (m *Model) closeAllConnectionsCmd() tea.Cmd {
 }
 
 func (m *Model) exportLogsCmd() tea.Cmd {
-	return m.run("导出日志", func() error {
+	m.busy = "导出日志"
+	return func() tea.Msg {
 		path := filepath.Join(m.opts.Paths.Logs, "tui-"+time.Now().Format("20060102-150405")+".log")
-		return m.ctrl.ExportLogs(path)
-	})
+		if err := m.ctrl.ExportLogs(path); err != nil {
+			return actionDoneMsg{label: "导出日志", err: err}
+		}
+		return actionDoneMsg{label: "导出日志", info: "已导出到 " + path}
+	}
 }
 
 func (m *Model) checkCoreUpdateCmd() tea.Cmd {

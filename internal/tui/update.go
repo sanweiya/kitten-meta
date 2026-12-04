@@ -70,12 +70,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case actionDoneMsg:
 		m.busy = ""
+		// Most commands change something that is already visible (a switch,
+		// the current profile, the node highlight, …). Only report errors and
+		// results that would otherwise be invisible, instead of a toast for
+		// every key press.
 		if msg.err != nil {
 			m.setToast("error", msg.err.Error())
 		} else if msg.info != "" {
 			m.setToast("info", msg.info)
-		} else {
-			m.setToast("success", msg.label+"完成")
 		}
 		return m, m.reconcileCmd()
 	case reconcileMsg:
@@ -690,7 +692,6 @@ func (m *Model) handleLogsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.logFollow {
 			m.logScroll = len(logs)
 		}
-		m.setToast("info", map[bool]string{true: "已跟随最新日志", false: "已暂停跟随"}[m.logFollow])
 	case "p":
 		m.logPause = !m.logPause
 		if !m.logPause {
@@ -698,25 +699,19 @@ func (m *Model) handleLogsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.pendingLogs = 0
 			m.logFollow = true
 		}
-		m.setToast("info", map[bool]string{true: "日志显示已暂停", false: "日志显示已恢复"}[m.logPause])
 	case "1":
 		m.logLevel = ""
 		m.logFollow = true
-		m.setToast("info", "显示全部日志")
 	case "2":
 		m.logLevel = "info"
-		m.setToast("info", "显示 info 及以上日志")
 	case "3":
 		m.logLevel = "warning"
-		m.setToast("info", "显示 warning 及以上日志")
 	case "4":
 		m.logLevel = "error"
-		m.setToast("info", "显示 error 日志")
 	case "c":
 		m.ctrl.ClearLogs()
 		m.logs = nil
 		m.logScroll = 0
-		m.setToast("success", "日志已清空")
 	case "s":
 		return m, m.exportLogsCmd()
 	}

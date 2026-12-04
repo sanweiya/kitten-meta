@@ -18,6 +18,10 @@ import (
 	"github.com/cx/kitten-meta/internal/system"
 )
 
+// notify is replaceable in tests so notification policy can be verified
+// without touching the desktop notification daemon.
+var notify = system.Notify
+
 // Options configures the tray process.
 type Options struct {
 	Socket           string
@@ -138,41 +142,39 @@ func (a *app) menu(id int32) {
 		a.quit()
 		return
 	}
+	// Routine toggles are reflected by the menu checkbox and tooltip. Do not
+	// post a desktop notification for every click; reserve notifications for
+	// failures and for actions whose result is otherwise invisible.
 	timeout := 15 * time.Second
-	progress := ""
 	switch cmd {
-	case ipc.CmdToggleCore:
-		timeout, progress = 180*time.Second, "正在切换内核…"
-	case ipc.CmdSetSystemProxy:
-		timeout, progress = 180*time.Second, "正在应用系统代理设置…"
-	case ipc.CmdSetTUN:
-		timeout, progress = 180*time.Second, "正在应用 TUN 设置…"
-	case ipc.CmdSetLAN:
-		timeout, progress = 180*time.Second, "正在应用局域网设置…"
-	case ipc.CmdSelectProfile:
-		timeout, progress = 180*time.Second, "正在切换订阅…"
-	case ipc.CmdUpdateProfile:
-		timeout, progress = 180*time.Second, "正在更新订阅…"
-	case ipc.CmdSetAutostart, ipc.CmdCopyEnv:
-		timeout = 15 * time.Second
+	case ipc.CmdToggleCore, ipc.CmdSetSystemProxy, ipc.CmdSetTUN,
+		ipc.CmdSetLAN, ipc.CmdSelectProfile, ipc.CmdUpdateProfile:
+		timeout = 180 * time.Second
 	case ipc.CmdQuit:
 		timeout = 5 * time.Second
 	}
-	if progress != "" {
-		system.Notify("Kitten Meta", progress)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	if err := a.client.Call(ctx, cmd, args, nil); err != nil {
-		log.Printf("托盘命令 %s 失败：%v", cmd, err)
-		system.Notify("Kitten Meta 操作失败", err.Error())
-		return
+	callErr := a.client.Call(ctx, cmd, args, nil)
+	if callErr != nil {
+		log.Printf("托盘命令 %s 失败：%v", cmd, callErr)
 	}
-	// The menu checkbox/tooltip is the feedback for normal toggles. Keep a
-	// notification only for operations whose result is otherwise invisible.
+	if title, body, ok := menuNotification(cmd, callErr); ok {
+		notify(title, body)
+	}
+}
+
+// menuNotification decides whether a tray menu action deserves a desktop
+// notification. Routine toggles are already visible through the menu
+// checkmarks and tooltip, so notifying on them would make the tray noisy.
+func menuNotification(cmd string, callErr error) (title, body string, ok bool) {
+	if callErr != nil {
+		return "Kitten Meta 操作失败", callErr.Error(), true
+	}
 	if cmd == ipc.CmdCopyEnv {
-		system.Notify("Kitten Meta", "代理环境变量已复制")
+		return "Kitten Meta", "代理环境变量已复制", true
 	}
+	return "", "", false
 }
 
 func (a *app) show() {
@@ -264,7 +266,7 @@ func fieldsAfter(s string) []string {
 func launchTUI() {
 	exe, err := os.Executable()
 	if err != nil {
-		system.Notify("Kitten Meta", "找不到主程序")
+		notify("Kitten Meta", "找不到主程序")
 		return
 	}
 	bin := filepath.Join(filepath.Dir(exe), "kitten-meta")
@@ -272,11 +274,11 @@ func launchTUI() {
 		if p, err := exec.LookPath("kitten-meta"); err == nil {
 			bin = p
 		} else {
-			system.Notify("Kitten Meta", "找不到 kitten-meta，可执行文件未安装")
+			notify("Kitten Meta", "找不到 kitten-meta，可执行文件未安装")
 			return
 		}
 	}
 	if err := system.LaunchTerminal(bin); err != nil {
-		system.Notify("Kitten Meta", "启动终端失败："+err.Error())
+		notify("Kitten Meta", "启动终端失败："+err.Error())
 	}
 }

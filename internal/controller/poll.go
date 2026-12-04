@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/cx/kitten-meta/internal/config"
@@ -238,7 +237,6 @@ func (c *Controller) SelectProxy(group, name string) error {
 	c.emit(EventProxies, c.Proxies())
 	c.emit(EventNode, map[string]string{"group": group, "node": name})
 	c.emit(EventState, c.Snapshot())
-	c.toast("success", "已切换节点："+name)
 	return nil
 }
 
@@ -305,7 +303,6 @@ func (c *Controller) CloseConnection(id string) error {
 	if err := c.core.API().CloseConnection(ctx, id); err != nil {
 		return actionErr("关闭连接失败：%s", err)
 	}
-	c.toast("success", "连接已关闭")
 	c.RefreshConnections()
 	return nil
 }
@@ -317,7 +314,6 @@ func (c *Controller) CloseAllConnections() error {
 	if err := c.core.API().CloseAllConnections(ctx); err != nil {
 		return actionErr("断开连接失败：%s", err)
 	}
-	c.toast("success", "已断开全部连接")
 	c.RefreshConnections()
 	return nil
 }
@@ -371,7 +367,6 @@ func (c *Controller) maybeAutoUpdate() {
 	}
 	c.emit(EventProfiles, c.Profiles())
 	if updated > 0 {
-		c.toast("success", fmt.Sprintf("已自动更新 %d 个订阅", updated))
 		c.mu.RLock()
 		running := c.state == StateRunning
 		c.mu.RUnlock()

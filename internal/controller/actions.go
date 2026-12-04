@@ -23,7 +23,6 @@ func (c *Controller) AddRemoteProfile(url, name string) (config.Profile, error) 
 		return config.Profile{}, err
 	}
 	c.emit(EventProfiles, c.Profiles())
-	c.toast("success", "已导入订阅："+p.Name)
 	return p, nil
 }
 
@@ -34,7 +33,6 @@ func (c *Controller) AddLocalProfile(path, name string) (config.Profile, error) 
 		return config.Profile{}, err
 	}
 	c.emit(EventProfiles, c.Profiles())
-	c.toast("success", "已导入本地配置："+p.Name)
 	return p, nil
 }
 
@@ -45,7 +43,6 @@ func (c *Controller) AddManualProfile(name, text string) (config.Profile, error)
 		return config.Profile{}, err
 	}
 	c.emit(EventProfiles, c.Profiles())
-	c.toast("success", "已创建配置："+p.Name)
 	return p, nil
 }
 
@@ -131,7 +128,6 @@ func (c *Controller) DeleteProfile(id string) error {
 		return err
 	}
 	c.emit(EventProfiles, c.Profiles())
-	c.toast("info", "配置已删除")
 	if wasCurrent {
 		c.mu.RLock()
 		running := c.state == StateRunning
@@ -151,11 +147,9 @@ func (c *Controller) SelectProfile(id string) error {
 	if err := c.profiles.SetCurrent(id); err != nil {
 		return err
 	}
-	p, _ := c.profiles.Get(id)
 	c.emit(EventProfiles, c.Profiles())
 	c.emit(EventSettings, c.Settings())
 	c.emit(EventState, c.Snapshot())
-	c.toast("success", "已切换到配置："+p.Name)
 	c.mu.RLock()
 	running := c.state == StateRunning
 	c.mu.RUnlock()
@@ -171,7 +165,6 @@ func (c *Controller) SaveProfileContent(id, text string) error {
 		return err
 	}
 	c.emit(EventProfiles, c.Profiles())
-	c.toast("success", "配置已保存")
 	if id == c.profiles.CurrentID() {
 		c.mu.RLock()
 		running := c.state == StateRunning
@@ -220,7 +213,6 @@ func (c *Controller) CheckCoreUpdate(ctx context.Context) (core.Release, error) 
 	if err != nil {
 		return core.Release{}, err
 	}
-	c.toast("info", fmt.Sprintf("本地 %s，最新 %s", emptyDash(rel.Current), rel.Tag))
 	return rel, nil
 }
 
@@ -336,13 +328,6 @@ func (c *Controller) LastProfileUpdate() time.Time {
 		return time.Time{}
 	}
 	return time.Unix(s.LastProfileUpdateAt, 0)
-}
-
-func emptyDash(s string) string {
-	if s == "" {
-		return "未安装"
-	}
-	return s
 }
 
 // SetLastPage persists the last visible page.

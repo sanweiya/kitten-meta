@@ -1,6 +1,7 @@
 package tray
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -101,5 +102,29 @@ func TestMenuStateEqualIgnoresLiveSpeeds(t *testing.T) {
 	b.Mode = "global"
 	if menuStateEqual(a, b) {
 		t.Fatal("mode change must rebuild the menu")
+	}
+}
+
+func TestMenuNotificationPolicy(t *testing.T) {
+	routine := []string{
+		ipc.CmdToggleCore,
+		ipc.CmdSetSystemProxy,
+		ipc.CmdSetTUN,
+		ipc.CmdSetLAN,
+		ipc.CmdSelectProfile,
+		ipc.CmdUpdateProfile,
+		ipc.CmdSetAutostart,
+	}
+	for _, cmd := range routine {
+		if _, _, ok := menuNotification(cmd, nil); ok {
+			t.Errorf("%s must not send a notification", cmd)
+		}
+	}
+	if title, _, ok := menuNotification(ipc.CmdCopyEnv, nil); !ok || title == "" {
+		t.Error("copy-env should confirm completion")
+	}
+	title, body, ok := menuNotification(ipc.CmdToggleCore, errors.New("boom"))
+	if !ok || title == "" || body != "boom" {
+		t.Errorf("failure notification = %q %q %v", title, body, ok)
 	}
 }
