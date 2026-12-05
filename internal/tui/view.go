@@ -2,16 +2,25 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/cx/kitten-meta/internal/controller"
 )
 
 // View implements tea.Model.
-func (m *Model) View() string {
+func (m *Model) View() tea.View {
+	v := tea.NewView(m.renderView())
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	v.WindowTitle = "Kitten Meta"
+	return v
+}
+
+func (m *Model) renderView() string {
 	if !m.ready || m.width <= 0 {
 		return "Kitten Meta\n\n正在启动…"
 	}
@@ -219,8 +228,8 @@ func renderSidebarCat(w int, state string) []string {
 	return lines
 }
 
-func sidebarLine(text string, color lipgloss.Color) string {
-	return lipgloss.NewStyle().Foreground(color).Render(text)
+func sidebarLine(text string, c color.Color) string {
+	return lipgloss.NewStyle().Foreground(c).Render(text)
 }
 
 func (m *Model) renderContent(w, h int) []string {

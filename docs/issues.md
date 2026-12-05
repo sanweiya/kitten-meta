@@ -76,13 +76,7 @@
 - [internal/paths/paths_test.go](../internal/paths/paths_test.go#L130-L133) 的 `TestRotatingWriterRecoversAfterRotationOpenFailure` 在 `os.Geteuid() == 0` 下会 `t.Skip`，因此在 root 容器内该恢复分支不会执行；
 - 若未来增加端到端测试，仍需注意显式隔离 `HOME`、`XDG_CONFIG_HOME`、`XDG_RUNTIME_DIR` 与 `PATH`（避免触碰宿主 `environment.d`、`autostart`、`mihomo`、`notify-send` 与窗口管理工具）。
 
-### 9. UI 依赖处于上游已标弃用的 v1 主版本
-
-- **位置**：[go.mod](../go.mod)
-- **现状**：TUI 直接依赖 `github.com/charmbracelet/bubbletea v1.3.10`、`github.com/charmbracelet/bubbles v1.0.0`、`github.com/charmbracelet/lipgloss v1.1.0`（上游模块已标 deprecated，迁移目标为 `charm.land/*/v2`），间接依赖中包含较旧的 `golang.org/x/text v0.3.8`。
-- **评估**：v2 涉及全部 TUI 组件签名迁移，当前 v1 在 `CGO_ENABLED=0` 下稳定运行，建议作为独立里程碑按需评估升级。
-
-### 10. 仓库地址标识与预留未调用符号
+### 9. 仓库地址标识与预留未调用符号
 
 - **仓库标识差异**：[go.mod](../go.mod) 与 [AGENTS.md](../AGENTS.md) 使用模块路径 `github.com/cx/kitten-meta`，而 [README.md](../README.md) 的 `git clone` 示例为 `https://github.com/sanweiya/kitten-meta.git`，对外发布前需确认权威仓库地址。
 - **保留未调用/仅预留符号**：

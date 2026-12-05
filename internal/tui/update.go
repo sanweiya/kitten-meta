@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/core"
@@ -27,12 +27,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.BackgroundColorMsg:
+		m.applyTheme(msg.IsDark())
+		return m, nil
+	case tea.ResumeMsg:
+		return m, tea.RequestBackgroundColor
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.ready = true
 		m.compact = m.settings.Compact || m.width < 78
-		m.searchInput.Width = max(20, m.width-24)
-		m.cmdInput.Width = max(20, m.width-24)
+		m.searchInput.SetWidth(max(20, m.width-24))
+		m.cmdInput.SetWidth(max(20, m.width-24))
 		m.resizeModal()
 		if m.opts.OnPage != nil && m.lastPageReport == "" {
 			m.lastPageReport = m.currentPageID()
@@ -116,13 +121,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.setToast("info", msg.info)
 			}
 		}
-		if msg.restoreMouse {
-			// Bubble Tea v1.3.10 disables mouse tracking in ReleaseTerminal but does not re-enable it in RestoreTerminal.
-			cmds := []tea.Cmd{tea.EnableMouseCellMotion, m.reconcileCmd()}
-			if tc := m.consumeToastCmd(); tc != nil {
-				cmds = append(cmds, tc)
-			}
-			return m, tea.Batch(cmds...)
+		if msg.label == "编辑配置" {
+			return m, tea.Batch(m.reconcileCmd(), tea.RequestBackgroundColor)
 		}
 		return m, m.reconcileCmd()
 	case reconcileMsg:
@@ -189,12 +189,29 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case ToastMsg:
 		m.setToast(msg.Level, msg.Text)
 		return m, nil
-	case tea.ResumeMsg:
-		return m, tea.EnableMouseCellMotion
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
+	default:
+		if m.modal != nil && m.modal.kind == modalPrompt {
+			return m, m.updateModal(msg)
+		}
+		if m.cmdMode {
+			var cmd tea.Cmd
+			m.cmdInput, cmd = m.cmdInput.Update(msg)
+			return m, cmd
+		}
+		if m.searchMode {
+			prev := m.searchInput.Value()
+			var cmd tea.Cmd
+			m.searchInput, cmd = m.searchInput.Update(msg)
+			if next := m.searchInput.Value(); next != prev {
+				m.search = next
+				m.resetSelection()
+			}
+			return m, cmd
+		}
 	}
 	return m, nil
 }
@@ -290,20 +307,24 @@ func (m *Model) handleEvent(ev controller.Event) tea.Cmd {
 }
 
 func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	mouse := msg.Mouse()
 	delta := 0
-	switch msg.Button {
-	case tea.MouseButtonWheelUp:
-		delta = -1
-	case tea.MouseButtonWheelDown:
-		delta = 1
+	if _, isWheel := msg.(tea.MouseWheelMsg); isWheel {
+		switch mouse.Button {
+		case tea.MouseWheelUp:
+			delta = -1
+		case tea.MouseWheelDown:
+			delta = 1
+		}
 	}
+	_, isClick := msg.(tea.MouseClickMsg)
 	if m.modal != nil {
 		if delta != 0 && m.modal.kind == modalHelp {
 			m.modal.scroll = max(0, m.modal.scroll+delta)
 			return m, nil
 		}
-		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
-			if zone, ok := m.zoneAt(msg.X, msg.Y); ok {
+		if isClick && mouse.Button == tea.MouseLeft {
+			if zone, ok := m.zoneAt(mouse.X, mouse.Y); ok {
 				return m, zone.action()
 			}
 			if m.modal.kind == modalHelp || m.modal.kind == modalMode {
@@ -316,10 +337,10 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.scrollPage(delta)
 		return m, nil
 	}
-	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+	if !isClick || mouse.Button != tea.MouseLeft {
 		return m, nil
 	}
-	if zone, ok := m.zoneAt(msg.X, msg.Y); ok {
+	if zone, ok := m.zoneAt(mouse.X, mouse.Y); ok {
 		return m, zone.action()
 	}
 	return m, nil
@@ -347,7 +368,7 @@ func (m *Model) scrollPage(delta int) {
 	}
 }
 
-func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		return m, tea.Quit
 	}
@@ -426,14 +447,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case ":":
 		m.cmdMode = true
 		m.cmdInput.SetValue("")
-		m.cmdInput.Focus()
-		return m, nil
+		return m, m.cmdInput.Focus()
 	case "/":
 		m.searchMode = true
 		m.searchInput.SetValue(m.search)
 		m.searchInput.CursorEnd()
-		m.searchInput.Focus()
-		return m, nil
+		return m, m.searchInput.Focus()
 	case "esc":
 		if m.search != "" {
 			m.search = ""
@@ -490,7 +509,7 @@ func (m *Model) resetSelection() {
 	}
 }
 
-func (m *Model) handleOverviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleOverviewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "s":
 		return m, m.setSystemProxyCmd(!m.snap.SystemProxy)
@@ -546,7 +565,7 @@ func (m *Model) moveProxyNode(delta int) {
 	m.selectProxyNode(m.proxyNodeIdx + delta)
 }
 
-func (m *Model) handleProxiesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleProxiesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
 		if m.proxyFocus == 0 {
@@ -640,7 +659,7 @@ func (m *Model) triggerUpdateProfile(p controller.ProfileSummary) tea.Cmd {
 	return m.updateProfileCmd(p.ID)
 }
 
-func (m *Model) handleProfilesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleProfilesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
 		m.selectProfileIdx(m.profileIdx - 1)
@@ -716,7 +735,7 @@ func sanitizeFilename(name string) string {
 	return out
 }
 
-func (m *Model) handleConnectionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleConnectionsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	list := m.filteredConnections()
 	switch msg.String() {
 	case "up", "k":
@@ -750,7 +769,7 @@ func (m *Model) handleConnectionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) handleRulesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleRulesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	list := m.filteredRules()
 	switch msg.String() {
 	case "up", "k":
@@ -771,7 +790,7 @@ func (m *Model) handleRulesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) handleLogsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	logs := m.filteredLogs()
 	switch msg.String() {
 	case "up", "k":
@@ -823,7 +842,7 @@ func (m *Model) handleLogsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) handleSettingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleSettingsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	items := m.settingsItems()
 	switch msg.String() {
 	case "up", "k":

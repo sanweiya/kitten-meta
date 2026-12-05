@@ -45,7 +45,7 @@
 
 ### 环境要求
 - Linux（X11 或 Wayland；系统托盘需会话 D-Bus 及 StatusNotifierHost）
-- Go **1.24+**（仅源码构建需要，零 CGO 依赖）
+- Go **1.26+**（仅源码构建需要，零 CGO 依赖）
 - 终端支持 ANSI 色彩（建议 100×30 以上）
 - 可选系统工具：`gsettings`（桌面代理）、`pkexec`（TUN 授权）、`wmctrl` 或 `xdotool`（唤醒终端窗口）
 
@@ -178,7 +178,7 @@ kitten-meta
 
 ```text
 ┌─────────────────────────────┐        ┌────────────────────────────────┐
-│ kitten-meta (TUI 前端)      │  RPC   │ kitten-meta-daemon (后台服务)   │
+│ kitten-meta (TUI 前端)      │  RPC   │ kitten-meta-daemon (后台服务)  │
 │  Bubble Tea Model / Pages   │◄──────►│  Controller                    │
 │  controller.Remote          │ events │   ├─ CoreManager ──────────────┼──> mihomo
 └─────────────────────────────┘        │   ├─ REST / WebSocket ─────────┼──> 127.0.0.1:API
@@ -261,7 +261,7 @@ make integration MIHOMO=/path/to/mihomo
 
 ## 第三方组件与许可证
 
-- [Bubble Tea](https://github.com/charmbracelet/bubbletea) / [Bubbles](https://github.com/charmbracelet/bubbles) / [Lip Gloss](https://github.com/charmbracelet/lipgloss) — MIT
+- [Bubble Tea v2](https://charm.land/bubbletea/v2) / [Bubbles v2](https://charm.land/bubbles/v2) / [Lip Gloss v2](https://charm.land/lipgloss/v2) — MIT
 - [godbus/dbus](https://github.com/godbus/dbus) / [gorilla/websocket](https://github.com/gorilla/websocket) — BSD-2-Clause
 - [go-runewidth](https://github.com/mattn/go-runewidth) — MIT
 - [yaml.v3](https://gopkg.in/yaml.v3) — MIT / Apache-2.0

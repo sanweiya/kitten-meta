@@ -1,15 +1,16 @@
 package tui
 
 import (
+	"image/color"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/cx/kitten-meta/internal/controller"
 )
 
 var blocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 
-func sparklineRow(values []int64, width int, fg lipgloss.Color) string {
+func sparklineRow(values []int64, width int, fg color.Color) string {
 	if width <= 0 {
 		return ""
 	}
@@ -88,12 +89,12 @@ func renderTrafficChart(samples []controller.Sample, w, h int) []string {
 	return lines
 }
 
-func barLine(fraction float64, width int, color lipgloss.Color) string {
+func barLine(fraction float64, width int, fg color.Color) string {
 	if width < 1 {
 		return ""
 	}
 	fraction = minFloat(maxFloat(fraction, 0), 1)
 	filled := int(float64(width) * fraction)
-	return lipgloss.NewStyle().Foreground(color).Render(strings.Repeat("█", filled)) +
+	return lipgloss.NewStyle().Foreground(fg).Render(strings.Repeat("█", filled)) +
 		mutedStyle.Render(strings.Repeat("░", width-filled))
 }

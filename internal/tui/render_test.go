@@ -2,13 +2,14 @@ package tui
 
 import (
 	"context"
+	"image/color"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/mihomo"
@@ -79,7 +80,11 @@ func TestViewAllPages(t *testing.T) {
 			m.compact = m.settings.Compact || m.width < 78
 			m.page = page
 			m.settingsIdx = 1
-			out := m.View()
+			v := m.View()
+			if !v.AltScreen || v.MouseMode != tea.MouseModeCellMotion || v.WindowTitle != "Kitten Meta" {
+				t.Fatalf("%dx%d page %v view attrs unexpected: AltScreen=%v MouseMode=%v Title=%q", size.w, size.h, page, v.AltScreen, v.MouseMode, v.WindowTitle)
+			}
+			out := v.Content
 			lines := strings.Split(out, "\n")
 			if len(lines) != size.h {
 				t.Fatalf("%dx%d page %v: got %d lines", size.w, size.h, page, len(lines))
@@ -96,7 +101,7 @@ func TestViewAllPages(t *testing.T) {
 func TestViewHelpModal(t *testing.T) {
 	m := testModel()
 	m.openHelp()
-	out := m.View()
+	out := m.View().Content
 	lines := strings.Split(out, "\n")
 	if len(lines) != m.height {
 		t.Fatalf("modal lines = %d", len(lines))
@@ -116,7 +121,7 @@ func TestSearchAndCommandInputs(t *testing.T) {
 	m.search = "DIRECT"
 	m.searchInput.SetValue("DIRECT")
 	m.searchInput.Focus()
-	out := m.View()
+	out := m.View().Content
 	if !strings.Contains(out, "DIRECT") {
 		t.Fatal("search value not rendered")
 	}
@@ -124,7 +129,7 @@ func TestSearchAndCommandInputs(t *testing.T) {
 	m.cmdMode = true
 	m.cmdInput.SetValue("mode global")
 	m.cmdInput.Focus()
-	out = m.View()
+	out = m.View().Content
 	if !strings.Contains(out, "mode global") {
 		t.Fatal("command value not rendered")
 	}
@@ -133,7 +138,7 @@ func TestSearchAndCommandInputs(t *testing.T) {
 func TestMouseSidebarAndSettings(t *testing.T) {
 	m := testModel()
 	m.View()
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 3, Y: 8})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: 3, Y: 8})
 	if m.page != PageProxies {
 		t.Fatalf("sidebar click page = %v", m.page)
 	}
@@ -141,7 +146,7 @@ func TestMouseSidebarAndSettings(t *testing.T) {
 	m.page = PageSettings
 	m.settingsIdx = 2
 	m.View()
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 25, Y: 4})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: 25, Y: 4})
 	if m.settingsIdx != 1 {
 		t.Fatalf("settings click index = %d", m.settingsIdx)
 	}
@@ -162,7 +167,7 @@ func TestMouseCompactTabs(t *testing.T) {
 		t.Fatalf("tab zones = %d", len(tabs))
 	}
 	z := tabs[1]
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: z.x + z.w/2, Y: 1})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: z.x + z.w/2, Y: 1})
 	if m.page != PageProxies {
 		t.Fatalf("tab click page = %v", m.page)
 	}
@@ -178,7 +183,7 @@ func TestMouseConfirmModal(t *testing.T) {
 		t.Fatalf("modal zones = %d", len(m.mouseZones))
 	}
 	z := m.mouseZones[len(m.mouseZones)-1]
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: z.x + 2, Y: z.y})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: z.x + 2, Y: z.y})
 	if !yes || m.modal != nil {
 		t.Fatalf("modal click yes=%v modal=%v", yes, m.modal)
 	}
@@ -188,7 +193,7 @@ func TestFooterShowsFullError(t *testing.T) {
 	m := testModel()
 	m.snap.State = controller.StateError
 	m.snap.Error = "未找到 mihomo 内核，请在设置页按 i 下载"
-	out := m.View()
+	out := m.View().Content
 	lines := strings.Split(out, "\n")
 	last := lines[len(lines)-1]
 	if !strings.Contains(last, m.snap.Error) {
@@ -220,7 +225,7 @@ func TestMousePromptButtons(t *testing.T) {
 		t.Fatalf("prompt zones = %d", len(m.mouseZones))
 	}
 	z := m.mouseZones[len(m.mouseZones)-1]
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: z.x + 2, Y: z.y})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: z.x + 2, Y: z.y})
 	if m.modal != nil || called != "" {
 		t.Fatalf("prompt confirm modal=%v called=%q", m.modal, called)
 	}
@@ -229,7 +234,7 @@ func TestMousePromptButtons(t *testing.T) {
 func TestLogsDigitsFilterInsteadOfNavigating(t *testing.T) {
 	m := testModel()
 	m.page = PageLogs
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: '2', Text: "2"})
 	if m.page != PageLogs {
 		t.Fatalf("digit navigated away: page=%v", m.page)
 	}
@@ -241,7 +246,7 @@ func TestLogsDigitsFilterInsteadOfNavigating(t *testing.T) {
 func TestProfilesRUsesRename(t *testing.T) {
 	m := testModel()
 	m.page = PageProfiles
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'R', Text: "R"})
 	if m.modal == nil || m.modal.title != "重命名配置" {
 		t.Fatalf("R did not open rename: %+v", m.modal)
 	}
@@ -264,7 +269,7 @@ func TestProxiesSortAndGroupDelay(t *testing.T) {
 		},
 	}
 	// Press 'o' to switch to delay-ascending sort.
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: 'o', Text: "o"})
 	nodes := m.visibleNodes()
 	if len(nodes) != 4 || nodes[0].Name != "fast" && nodes[0].Name != "自动选择" {
 		t.Fatalf("delay sort failed: %+v", nodes)
@@ -272,7 +277,7 @@ func TestProxiesSortAndGroupDelay(t *testing.T) {
 	if nodes[len(nodes)-1].Name != "timeout" {
 		t.Fatalf("timed-out node should sort last, got %+v", nodes)
 	}
-	out := m.View()
+	out := m.View().Content
 	if !strings.Contains(out, "超时") {
 		t.Fatal("timed out node should render 超时")
 	}
@@ -285,7 +290,7 @@ func TestOverviewSubscriptionHero(t *testing.T) {
 		Download: 2 << 30,
 		Total:    10 << 30,
 	}
-	out := m.View()
+	out := m.View().Content
 	if !strings.Contains(out, "订阅流量") {
 		t.Fatal("overview hero should show subscription quota when present")
 	}
@@ -312,7 +317,7 @@ func TestMouseClickInfoSettingsDoesNotPanic(t *testing.T) {
 	m.settingsIdx = aboutIdx
 	m.View()
 	z := m.mouseZones[len(m.mouseZones)-1]
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: z.x + 2, Y: z.y})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: z.x + 2, Y: z.y})
 }
 
 func TestMouseClickProxyGroupKeepsSelectionOnRefresh(t *testing.T) {
@@ -350,7 +355,7 @@ func TestMouseClickProxyGroupKeepsSelectionOnRefresh(t *testing.T) {
 	if target == nil {
 		t.Fatal("proxy group zone not found")
 	}
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: target.x + 2, Y: target.y})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: target.x + 2, Y: target.y})
 	if m.proxyGroupName != "OpenAI" || m.proxyGroupIdx != 1 {
 		t.Fatalf("clicked group = (%d, %q), want (1, OpenAI)", m.proxyGroupIdx, m.proxyGroupName)
 	}
@@ -398,7 +403,7 @@ func TestEmojiBorderAlignment(t *testing.T) {
 		},
 	}
 	m.selectProxyGroup(1) // select "🌩️Cloudflare" so it renders in both selected row and right box title
-	out := m.View()
+	out := m.View().Content
 	if strings.Contains(out, "🌩") || strings.Contains(out, "🔰") || strings.Contains(out, "🇨🇳") {
 		t.Fatalf("rendered proxies view still contains emoji: %s", out)
 	}
@@ -423,20 +428,20 @@ func TestProxiesLeftRightSwitchesFocus(t *testing.T) {
 	m := testModel()
 	m.page = PageProxies
 	m.proxyFocus = 0
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyRight})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyRight})
 	if m.proxyFocus != 1 {
 		t.Fatalf("right arrow should focus node column, got %d", m.proxyFocus)
 	}
-	_, _ = m.handleKey(tea.KeyMsg{Type: tea.KeyLeft})
+	_, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyLeft})
 	if m.proxyFocus != 0 {
 		t.Fatalf("left arrow should focus group column, got %d", m.proxyFocus)
 	}
 	m.compact = false
-	if !strings.Contains(m.View(), "←→ 切列") {
+	if !strings.Contains(ansiStripTest(m.View().Content), "←→ 切列") {
 		t.Fatal("proxies footer should show ←→ 切列")
 	}
 	m.compact = true
-	if !strings.Contains(m.View(), "←→ 切列") {
+	if !strings.Contains(ansiStripTest(m.View().Content), "←→ 切列") {
 		t.Fatal("compact proxies footer should show ←→ 切列")
 	}
 }
@@ -444,7 +449,7 @@ func TestProxiesLeftRightSwitchesFocus(t *testing.T) {
 func TestProfilesActionsAndAddButton(t *testing.T) {
 	m := testModel()
 	m.page = PageProfiles
-	out := m.View()
+	out := ansiStripTest(m.View().Content)
 	if strings.Contains(out, "配置预览") {
 		t.Fatal("profiles page should no longer render 配置预览")
 	}
@@ -462,7 +467,7 @@ func TestProfilesActionsAndAddButton(t *testing.T) {
 		t.Fatal("compact profiles footer should include 重命名")
 	}
 	m.compact = false
-	out = m.View()
+	out = m.View().Content
 	_ = out
 
 	// Click "+ 新增配置" row at the bottom of the left list (zone x == m.zoneBaseX, second row inside list box).
@@ -477,7 +482,7 @@ func TestProfilesActionsAndAddButton(t *testing.T) {
 	if plusZone == nil {
 		t.Fatal("+ add button zone not found")
 	}
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: plusZone.x + 2, Y: plusZone.y})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: plusZone.x + 2, Y: plusZone.y})
 	if m.modal == nil || m.modal.title != "新增配置" {
 		t.Fatalf("clicking + did not open add modal: %+v", m.modal)
 	}
@@ -485,7 +490,7 @@ func TestProfilesActionsAndAddButton(t *testing.T) {
 
 	// Click "删除" button (last registered detail button zone).
 	delZone := m.mouseZones[len(m.mouseZones)-1]
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: delZone.x + 1, Y: delZone.y})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: delZone.x + 1, Y: delZone.y})
 	if m.modal == nil || m.modal.title != "删除配置" {
 		t.Fatalf("clicking 删除 did not open delete modal: %+v", m.modal)
 	}
@@ -595,7 +600,7 @@ func TestCompactTabsFitAtMinWidth(t *testing.T) {
 	m.width = 56
 	m.height = 16
 	m.compact = true
-	out := m.View()
+	out := m.View().Content
 	lines := strings.Split(out, "\n")
 	tabRow := ansiStripTest(lines[1])
 	if !strings.Contains(tabRow, "7 设") {
@@ -615,7 +620,7 @@ func TestCompactTabsFitAtMinWidth(t *testing.T) {
 		t.Fatalf("compact tab zones = %d, want %d", len(tabZones), len(pages))
 	}
 	lastZone := tabZones[len(tabZones)-1]
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: lastZone.x + 1, Y: 1})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: lastZone.x + 1, Y: 1})
 	if m.page != PageSettings {
 		t.Fatalf("clicking last compact tab selected %v, want PageSettings", m.page)
 	}
@@ -686,13 +691,13 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 	m.compact = false
 
 	// 1. Click header [规则模式] chip -> opens modalMode, then click "全局模式" option.
-	hdr := ansiStripTest(m.View())
+	hdr := ansiStripTest(m.View().Content)
 	hdrIdx := strings.Index(hdr, "[规则模式]")
 	if hdrIdx < 0 {
 		t.Fatalf("header missing mode chip: %q", hdr)
 	}
 	modeX := lipgloss.Width(hdr[:hdrIdx])
-	_, _ = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: modeX + 1, Y: 0})
+	_, _ = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: modeX + 1, Y: 0})
 	if m.modal == nil || m.modal.kind != modalMode {
 		t.Fatalf("clicking header mode chip did not open modalMode: %+v", m.modal)
 	}
@@ -709,7 +714,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 	if globalOptZone == nil {
 		t.Fatal("modalMode option zone missing")
 	}
-	_, cmd := m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: globalOptZone.x + 2, Y: globalOptZone.y})
+	_, cmd := m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: globalOptZone.x + 2, Y: globalOptZone.y})
 	if m.modal != nil {
 		t.Fatalf("modalMode did not close after option click")
 	}
@@ -723,7 +728,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 
 	// 2. Click [直连] pill directly on Overview hero row, and verify status click still toggles core.
 	m.page = PageOverview
-	out := ansiStripTest(m.View())
+	out := ansiStripTest(m.View().Content)
 	lines := strings.Split(out, "\n")
 	heroRowY := m.zoneBaseY + 1
 	rowRunes := lines[heroRowY]
@@ -732,7 +737,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 		t.Fatalf("overview hero missing [直连] pill: %q", rowRunes)
 	}
 	directX := lipgloss.Width(rowRunes[:directByte])
-	_, cmd = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: directX + 1, Y: heroRowY})
+	_, cmd = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: directX + 1, Y: heroRowY})
 	if cmd == nil {
 		t.Fatal("expected setModeCmd when clicking [直连] on Overview")
 	}
@@ -743,7 +748,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 
 	statusByte := strings.Index(rowRunes, "● 已连接")
 	statusX := lipgloss.Width(rowRunes[:statusByte])
-	_, cmd = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: statusX + 1, Y: heroRowY})
+	_, cmd = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: statusX + 1, Y: heroRowY})
 	if cmd == nil {
 		t.Fatal("expected toggleCoreCmd when clicking status on Overview")
 	}
@@ -754,7 +759,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 
 	// 3. Click [全局] pill directly on Proxies toolbar.
 	m.page = PageProxies
-	out = ansiStripTest(m.View())
+	out = ansiStripTest(m.View().Content)
 	lines = strings.Split(out, "\n")
 	toolbarY := m.zoneBaseY
 	toolbarRow := lines[toolbarY]
@@ -763,7 +768,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 		t.Fatalf("proxies toolbar missing [全局] pill: %q", toolbarRow)
 	}
 	globalX := lipgloss.Width(toolbarRow[:globalByte])
-	_, cmd = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: globalX + 1, Y: toolbarY})
+	_, cmd = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: globalX + 1, Y: toolbarY})
 	if cmd == nil {
 		t.Fatal("expected setModeCmd when clicking [全局] on Proxies")
 	}
@@ -789,7 +794,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 		t.Fatalf("activating 代理模式 setting did not open modalMode: %+v", m.modal)
 	}
 	// Verify blank separator above [ 取消 ] and clicking [ 取消 ] dismisses modal without changing mode.
-	modalOut := ansiStripTest(m.View())
+	modalOut := ansiStripTest(m.View().Content)
 	if !strings.Contains(modalOut, "[ 取消 ]") {
 		t.Fatalf("modalMode missing bracketed cancel button: %q", modalOut)
 	}
@@ -808,7 +813,7 @@ func TestMouseModeSwitchingHeaderOverviewProxiesAndSettings(t *testing.T) {
 	}
 	cancelByte := strings.Index(modalLines[cancelRow], "[ 取消 ]")
 	cancelX := lipgloss.Width(modalLines[cancelRow][:cancelByte])
-	_, cmd = m.handleMouse(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: cancelX + 2, Y: cancelRow})
+	_, cmd = m.handleMouse(tea.MouseClickMsg{Button: tea.MouseLeft, X: cancelX + 2, Y: cancelRow})
 	if m.modal != nil || cmd != nil || len(rec.modes) != 3 {
 		t.Fatalf("clicking [ 取消 ] failed: modal=%v cmd=%v modes=%v", m.modal, cmd, rec.modes)
 	}
@@ -819,7 +824,7 @@ func TestOverviewQuickNoTruncationAt100(t *testing.T) {
 	m.width = 100
 	m.height = 30
 	m.compact = false
-	out := ansiStripTest(m.View())
+	out := ansiStripTest(m.View().Content)
 	if !strings.Contains(out, "[a] 开机启动") {
 		t.Fatalf("overview at 100x30 truncated quick toggle: %s", out)
 	}
@@ -842,6 +847,47 @@ func TestOverviewFooterOmitsSearchAndCommandHints(t *testing.T) {
 	m.page = PageProxies
 	if hints := ansiStripTest(m.footerHints()); !strings.Contains(hints, "搜索") || !strings.Contains(hints, "命令") {
 		t.Fatalf("non-overview footer should retain 搜索/命令, got: %q", hints)
+	}
+}
+
+func TestLightThemeRenderAllPagesAndModal(t *testing.T) {
+	t.Cleanup(func() { applyTheme(true) })
+
+	m := testModel()
+	darkOut := m.View().Content
+	m.Update(tea.BackgroundColorMsg{Color: color.RGBA{R: 255, G: 255, B: 255, A: 255}})
+
+	for _, size := range []struct{ w, h int }{{100, 30}, {70, 24}} {
+		for page := PageOverview; page < pageCount; page++ {
+			m.width, m.height = size.w, size.h
+			m.compact = m.settings.Compact || m.width < 78
+			m.page = page
+			m.modal = nil
+			out := m.View().Content
+			lines := strings.Split(out, "\n")
+			if len(lines) != size.h {
+				t.Fatalf("light %dx%d page %v: got %d lines", size.w, size.h, page, len(lines))
+			}
+			for i, line := range lines {
+				if lipgloss.Width(line) != size.w {
+					t.Fatalf("light %dx%d page %v line %d: width=%d", size.w, size.h, page, i, lipgloss.Width(line))
+				}
+			}
+		}
+	}
+
+	m.width, m.height = 120, 36
+	m.compact = false
+	m.page = PageOverview
+	lightOut := m.View().Content
+	if lightOut == darkOut {
+		t.Fatal("light theme View output identical to dark theme")
+	}
+
+	m.openHelp()
+	modalOut := m.View().Content
+	if strings.Contains(modalOut, "48;2;15;17;23m") {
+		t.Fatalf("light modal still contains hardcoded dark background escape: %q", modalOut)
 	}
 }
 

@@ -2,10 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/controller"
 )
@@ -134,7 +135,7 @@ func (m *Model) renderProfileList(w, h int, list []controller.ProfileSummary, ba
 
 type profileButton struct {
 	label  string
-	fg     lipgloss.Color
+	fg     color.Color
 	bold   bool
 	action func() tea.Cmd
 }

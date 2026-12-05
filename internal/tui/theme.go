@@ -2,55 +2,112 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/textinput"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
-// Palette: a warm ink console rather than a copy of the GTK client.
+// Palette: adaptive warm ink (dark) and warm paper/ink (light) themes.
 var (
-	cBg      = lipgloss.Color("#0f1117")
-	cPanel   = lipgloss.Color("#171b24")
-	cPanelHi = lipgloss.Color("#2a3140")
-	cBorder  = lipgloss.Color("#2b3444")
-	cFg      = lipgloss.Color("#e9e3d6")
-	cDim     = lipgloss.Color("#9aa3b5")
-	cMuted   = lipgloss.Color("#657089")
-	cMint    = lipgloss.Color("#7fd1ae")
-	cAmber   = lipgloss.Color("#e8b86d")
-	cCoral   = lipgloss.Color("#e07a5f")
-	cBlue    = lipgloss.Color("#8ab4f8")
-	cPurple  = lipgloss.Color("#c4a7e7")
-	cRose    = lipgloss.Color("#e09a9a")
+	currentThemeIsDark = true
+
+	cBg      color.Color
+	cPanel   color.Color
+	cPanelHi color.Color
+	cBorder  color.Color
+	cFg      color.Color
+	cDim     color.Color
+	cMuted   color.Color
+	cMint    color.Color
+	cAmber   color.Color
+	cCoral   color.Color
+	cBlue    color.Color
+	cPurple  color.Color
+	cRose    color.Color
+
+	baseStyle      lipgloss.Style
+	dimStyle       lipgloss.Style
+	mutedStyle     lipgloss.Style
+	fgStyle        lipgloss.Style
+	boldStyle      lipgloss.Style
+	mintStyle      lipgloss.Style
+	amberStyle     lipgloss.Style
+	coralStyle     lipgloss.Style
+	blueStyle      lipgloss.Style
+	purpleStyle    lipgloss.Style
+	selectedStyle  lipgloss.Style
+	selectedBg     lipgloss.Style
+	sidebarStyle   lipgloss.Style
+	activeNavStyle lipgloss.Style
+	panelStyle     lipgloss.Style
+	panelHiStyle   lipgloss.Style
+	keyCapStyle    lipgloss.Style
 )
 
-var (
-	baseStyle      = lipgloss.NewStyle().Foreground(cFg)
-	dimStyle       = lipgloss.NewStyle().Foreground(cDim)
-	mutedStyle     = lipgloss.NewStyle().Foreground(cMuted)
-	fgStyle        = lipgloss.NewStyle().Foreground(cFg)
-	boldStyle      = lipgloss.NewStyle().Foreground(cFg).Bold(true)
-	mintStyle      = lipgloss.NewStyle().Foreground(cMint)
-	amberStyle     = lipgloss.NewStyle().Foreground(cAmber)
-	coralStyle     = lipgloss.NewStyle().Foreground(cCoral)
-	blueStyle      = lipgloss.NewStyle().Foreground(cBlue)
-	purpleStyle    = lipgloss.NewStyle().Foreground(cPurple)
-	selectedStyle  = lipgloss.NewStyle().Background(cPanelHi).Foreground(cMint).Bold(true)
-	selectedBg     = lipgloss.NewStyle().Background(cPanelHi)
-	sidebarStyle   = lipgloss.NewStyle().Foreground(cFg)
+func init() {
+	applyTheme(true)
+}
+
+func applyTheme(isDark bool) {
+	currentThemeIsDark = isDark
+	ld := lipgloss.LightDark(isDark)
+
+	cBg = ld(lipgloss.Color("#f6f7fb"), lipgloss.Color("#0f1117"))
+	cPanel = ld(lipgloss.Color("#eceff5"), lipgloss.Color("#171b24"))
+	cPanelHi = ld(lipgloss.Color("#dce3ef"), lipgloss.Color("#2a3140"))
+	cBorder = ld(lipgloss.Color("#b8c2d4"), lipgloss.Color("#2b3444"))
+	cFg = ld(lipgloss.Color("#1e2430"), lipgloss.Color("#e9e3d6"))
+	cDim = ld(lipgloss.Color("#4c566a"), lipgloss.Color("#9aa3b5"))
+	cMuted = ld(lipgloss.Color("#647087"), lipgloss.Color("#657089"))
+	cMint = ld(lipgloss.Color("#0b6e4b"), lipgloss.Color("#7fd1ae"))
+	cAmber = ld(lipgloss.Color("#a85d00"), lipgloss.Color("#e8b86d"))
+	cCoral = ld(lipgloss.Color("#c0392b"), lipgloss.Color("#e07a5f"))
+	cBlue = ld(lipgloss.Color("#1d5fd6"), lipgloss.Color("#8ab4f8"))
+	cPurple = ld(lipgloss.Color("#6d35c9"), lipgloss.Color("#c4a7e7"))
+	cRose = ld(lipgloss.Color("#b54058"), lipgloss.Color("#e09a9a"))
+
+	baseStyle = lipgloss.NewStyle().Foreground(cFg)
+	dimStyle = lipgloss.NewStyle().Foreground(cDim)
+	mutedStyle = lipgloss.NewStyle().Foreground(cMuted)
+	fgStyle = lipgloss.NewStyle().Foreground(cFg)
+	boldStyle = lipgloss.NewStyle().Foreground(cFg).Bold(true)
+	mintStyle = lipgloss.NewStyle().Foreground(cMint)
+	amberStyle = lipgloss.NewStyle().Foreground(cAmber)
+	coralStyle = lipgloss.NewStyle().Foreground(cCoral)
+	blueStyle = lipgloss.NewStyle().Foreground(cBlue)
+	purpleStyle = lipgloss.NewStyle().Foreground(cPurple)
+	selectedStyle = lipgloss.NewStyle().Background(cPanelHi).Foreground(cMint).Bold(true)
+	selectedBg = lipgloss.NewStyle().Background(cPanelHi)
+	sidebarStyle = lipgloss.NewStyle().Foreground(cFg)
 	activeNavStyle = lipgloss.NewStyle().Background(cPanelHi).Foreground(cMint).Bold(true)
-	panelStyle     = lipgloss.NewStyle().Foreground(cFg)
-	panelHiStyle   = lipgloss.NewStyle().Foreground(cFg)
-	keyCapStyle    = lipgloss.NewStyle().Foreground(cBlue).Bold(true)
-)
+	panelStyle = lipgloss.NewStyle().Foreground(cFg)
+	panelHiStyle = lipgloss.NewStyle().Foreground(cFg)
+	keyCapStyle = lipgloss.NewStyle().Foreground(cBlue).Bold(true)
+}
+
+func adaptiveTextInputStyles() textinput.Styles {
+	s := textinput.DefaultStyles(currentThemeIsDark)
+	s.Focused.Text = fgStyle
+	s.Focused.Placeholder = mutedStyle
+	s.Focused.Suggestion = mutedStyle
+	s.Focused.Prompt = keyCapStyle
+	s.Blurred.Text = dimStyle
+	s.Blurred.Placeholder = mutedStyle
+	s.Blurred.Suggestion = mutedStyle
+	s.Blurred.Prompt = dimStyle
+	s.Cursor.Color = cMint
+	return s
+}
 
 func hintPair(key, label string) string {
 	return keyCapStyle.Render(key) + " " + dimStyle.Render(label)
 }
 
-func rowStyle(fg lipgloss.Color, selected, bold bool) lipgloss.Style {
+func rowStyle(fg color.Color, selected, bold bool) lipgloss.Style {
 	st := lipgloss.NewStyle().Foreground(fg)
 	if selected {
 		st = st.Background(cPanelHi)
@@ -80,7 +137,7 @@ func sectionHeader(title string, w int) string {
 	return prefix + " " + lipgloss.NewStyle().Foreground(cBorder).Render(strings.Repeat("─", rest))
 }
 
-func stateColor(state string) lipgloss.Color {
+func stateColor(state string) color.Color {
 	switch state {
 	case "running":
 		return cMint
@@ -166,7 +223,7 @@ func renderModePills(active string, withPrefix bool) (string, []modePill) {
 	return b.String(), pills
 }
 
-func levelColor(level string) lipgloss.Color {
+func levelColor(level string) color.Color {
 	switch strings.ToLower(level) {
 	case "error", "fatal":
 		return cCoral
@@ -192,7 +249,7 @@ func levelLabel(level string) string {
 	}
 }
 
-func delayColor(ms int) lipgloss.Color {
+func delayColor(ms int) color.Color {
 	switch {
 	case ms <= 0:
 		return cMuted
@@ -209,19 +266,19 @@ func dot(state string) string {
 	return lipgloss.NewStyle().Foreground(stateColor(state)).Render("●")
 }
 
-func chip(text string, fg lipgloss.Color) string {
+func chip(text string, fg color.Color) string {
 	return lipgloss.NewStyle().Foreground(fg).Bold(true).Render("[" + text + "]")
 }
 
 // box draws a titled rounded panel with exact outer dimensions.
-func box(title string, w, h int, body []string, borderColor lipgloss.Color, bg lipgloss.Color) string {
+func box(title string, w, h int, body []string, borderColor color.Color, bg color.Color) string {
 	if w < 6 || h < 3 {
 		return ""
 	}
-	if borderColor == "" {
+	if borderColor == nil {
 		borderColor = cBorder
 	}
-	if bg == "" {
+	if bg == nil {
 		bg = cPanel
 	}
 	border := lipgloss.NewStyle().Foreground(borderColor)
@@ -253,7 +310,7 @@ func box(title string, w, h int, body []string, borderColor lipgloss.Color, bg l
 }
 
 // flatBox is a borderless block with a subtle background.
-func flatBox(w, h int, body []string, bg lipgloss.Color) string {
+func flatBox(w, h int, body []string, bg color.Color) string {
 	if w < 2 || h < 1 {
 		return ""
 	}
@@ -505,10 +562,10 @@ func max64(a, b int64) int64 {
 }
 
 func lipglossPlaceStyle(w, h int, content string) string {
-	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, content, lipgloss.WithWhitespaceBackground(cBg))
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, content)
 }
 
-func progressBar(fraction float64, width int, fg lipgloss.Color) string {
+func progressBar(fraction float64, width int, fg color.Color) string {
 	if width <= 0 {
 		return ""
 	}

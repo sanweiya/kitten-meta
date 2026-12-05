@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/core"
 )
@@ -42,6 +42,7 @@ type modal struct {
 func newPrompt(title, hint, value string, onSubmit func(string) tea.Cmd) *modal {
 	ti := textinput.New()
 	ti.Prompt = ""
+	ti.SetStyles(adaptiveTextInputStyles())
 	ti.SetValue(value)
 	ti.CursorEnd()
 	ti.Focus()
@@ -114,7 +115,7 @@ func (m *Model) resizeModal() {
 	}
 	m.modal.width = w
 	if m.modal.kind == modalPrompt {
-		m.modal.input.Width = max(10, w-8)
+		m.modal.input.SetWidth(max(10, w-8))
 	}
 }
 
@@ -123,7 +124,7 @@ func (m *Model) updateModal(msg tea.Msg) tea.Cmd {
 	if mod == nil {
 		return nil
 	}
-	key, isKey := msg.(tea.KeyMsg)
+	key, isKey := msg.(tea.KeyPressMsg)
 	if !isKey {
 		if mod.kind == modalPrompt {
 			var cmd tea.Cmd
@@ -371,7 +372,7 @@ func (m *Model) viewModal() string {
 					return nil
 				}
 				m.modal.selected = idx
-				return m.updateModal(tea.KeyMsg{Type: tea.KeyEnter})
+				return m.updateModal(tea.KeyPressMsg{Code: tea.KeyEnter})
 			})
 		}
 	}

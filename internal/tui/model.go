@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textinput"
-	tea "github.com/charmbracelet/bubbletea"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/core"
@@ -74,6 +74,7 @@ type Model struct {
 	height  int
 	ready   bool
 	compact bool
+	darkBg  bool
 
 	page        Page
 	snap        controller.Snapshot
@@ -160,6 +161,7 @@ func New(opts Options) *Model {
 	m := &Model{
 		ctrl:          opts.Controller,
 		opts:          opts,
+		darkBg:        true,
 		page:          PageOverview,
 		logFollow:     true,
 		logLevel:      "",
@@ -190,9 +192,25 @@ func New(opts Options) *Model {
 	ci.Placeholder = "输入命令，例如 mode global / start / page logs"
 	ci.CharLimit = 160
 	m.cmdInput = ci
+	m.syncInputStyles()
 	m.syncProxySelection()
 	m.syncProfileSelection()
 	return m
+}
+
+func (m *Model) applyTheme(isDark bool) {
+	m.darkBg = isDark
+	applyTheme(isDark)
+	m.syncInputStyles()
+}
+
+func (m *Model) syncInputStyles() {
+	styles := adaptiveTextInputStyles()
+	m.searchInput.SetStyles(styles)
+	m.cmdInput.SetStyles(styles)
+	if m.modal != nil && m.modal.kind == modalPrompt {
+		m.modal.input.SetStyles(styles)
+	}
 }
 
 func pageFromID(id string) Page {
@@ -288,7 +306,7 @@ func (m *Model) enterPageCmd() tea.Cmd {
 // Init implements tea.Model.
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
-		tea.SetWindowTitle("Kitten Meta"),
+		tea.RequestBackgroundColor,
 		m.nextTickCmd(),
 		waitEvent(m.ctrl.Events()),
 	)

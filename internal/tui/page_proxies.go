@@ -2,10 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/mihomo"
 )
@@ -65,7 +66,7 @@ func (m *Model) renderProxies(w, h int) []string {
 	return lines
 }
 
-func (m *Model) renderProxyGroups(w, h int, border lipgloss.Color, baseY int) string {
+func (m *Model) renderProxyGroups(w, h int, border color.Color, baseY int) string {
 	bodyH := max(1, h-2)
 	m.proxyGroupIdx = clamp(m.proxyGroupIdx, 0, len(m.proxies.Groups)-1)
 	m.proxyGroupScroll = adjustScroll(m.proxyGroupScroll, m.proxyGroupIdx, bodyH)
@@ -96,7 +97,7 @@ func (m *Model) renderProxyGroups(w, h int, border lipgloss.Color, baseY int) st
 	return box("策略组", w, h, body, border, cPanel)
 }
 
-func (m *Model) renderProxyNodes(w, h int, border lipgloss.Color, baseX, baseY int) string {
+func (m *Model) renderProxyNodes(w, h int, border color.Color, baseX, baseY int) string {
 	nodes := m.visibleNodes()
 	visible := max(1, h-4)
 	m.proxyNodeIdx = clamp(m.proxyNodeIdx, 0, max(0, len(nodes)-1))

@@ -2,10 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/cx/kitten-meta/internal/controller"
 )
 
@@ -114,7 +115,7 @@ func (m *Model) overviewStats(w, h int) string {
 	items := []struct {
 		label string
 		value string
-		color lipgloss.Color
+		color color.Color
 	}{
 		{"下载速度", humanSpeed(m.metrics.Down), cMint},
 		{"上传速度", humanSpeed(m.metrics.Up), cBlue},
@@ -155,7 +156,7 @@ func (m *Model) overviewStats(w, h int) string {
 func statCard(item struct {
 	label string
 	value string
-	color lipgloss.Color
+	color color.Color
 }, w, h int) string {
 	body := []string{
 		dimStyle.Render(item.label),
@@ -168,10 +169,10 @@ const quickSingleRowMinW = 82
 
 func (m *Model) overviewQuick(w, h, baseY int) string {
 	s := m.settings
-	toggle := func(key, label string, on bool, color lipgloss.Color) string {
+	toggle := func(key, label string, on bool, fg color.Color) string {
 		state := mutedStyle.Render("○ 关")
 		if on {
-			state = lipgloss.NewStyle().Foreground(color).Bold(true).Render("● 开")
+			state = lipgloss.NewStyle().Foreground(fg).Bold(true).Render("● 开")
 		}
 		return keyCapStyle.Render("["+key+"]") + " " + fgStyle.Render(label) + " " + state
 	}

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/core"
@@ -30,10 +30,9 @@ type logsLoadedMsg struct {
 }
 type logsClearedMsg struct{}
 type actionDoneMsg struct {
-	label        string
-	err          error
-	info         string
-	restoreMouse bool
+	label string
+	err   error
+	info  string
 }
 type coreUpdateMsg struct {
 	rel core.Release
@@ -448,19 +447,19 @@ func (m *Model) editProfileCmd(id string) tea.Cmd {
 func (m *Model) finishEditor(msg execEditorMsg, err error) tea.Msg {
 	defer os.Remove(msg.path)
 	if err != nil {
-		return actionDoneMsg{label: "编辑配置", err: fmt.Errorf("编辑器退出异常：%w", err), restoreMouse: true}
+		return actionDoneMsg{label: "编辑配置", err: fmt.Errorf("编辑器退出异常：%w", err)}
 	}
 	content, readErr := os.ReadFile(msg.path)
 	if readErr != nil {
-		return actionDoneMsg{label: "编辑配置", err: readErr, restoreMouse: true}
+		return actionDoneMsg{label: "编辑配置", err: readErr}
 	}
 	if string(content) == msg.original {
-		return actionDoneMsg{label: "编辑配置", info: "配置未修改", restoreMouse: true}
+		return actionDoneMsg{label: "编辑配置", info: "配置未修改"}
 	}
 	if err := m.ctrl.SaveProfileContent(msg.id, string(content)); err != nil {
-		return actionDoneMsg{label: "编辑配置", err: err, restoreMouse: true}
+		return actionDoneMsg{label: "编辑配置", err: err}
 	}
-	return actionDoneMsg{label: "编辑配置", restoreMouse: true}
+	return actionDoneMsg{label: "编辑配置"}
 }
 
 func (m *Model) loadLogsCmd() tea.Cmd {

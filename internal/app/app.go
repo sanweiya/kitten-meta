@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/ipc"
@@ -110,10 +110,7 @@ func Run(opts Options) error {
 			go func() { _ = remote.SetPage(id) }()
 		},
 	})
-	program := tea.NewProgram(model,
-		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
-	)
+	program := tea.NewProgram(model)
 	log.Printf("%s %s TUI 启动（后台服务已连接）", version.AppName, version.Version)
 	_, runErr := program.Run()
 	log.Printf("TUI 已退出：%v", runErr)
