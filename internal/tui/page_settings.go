@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/cx/kitten-meta/internal/system"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/cx/kitten-meta/internal/version"
 )
 
@@ -33,8 +33,8 @@ func (m *Model) settingsItems() []settingItem {
 		{label: "mihomo 内核", desc: "启动或停止当前内核进程", value: stateLabel(string(snap.State)), kind: "action", activate: func() tea.Cmd {
 			return m.toggleCoreCmd()
 		}},
-		{label: "开机启动", desc: "登录桌面后自动启动后台服务与托盘", value: onOff(system.AutostartEnabled()), kind: "toggle", activate: func() tea.Cmd {
-			return m.setAutostartCmd(!system.AutostartEnabled())
+		{label: "开机启动", desc: "登录桌面后自动启动后台服务与托盘", value: onOff(m.autostart), kind: "toggle", activate: func() tea.Cmd {
+			return m.setAutostartCmd(!m.autostart)
 		}},
 		{label: "启动时启动内核", desc: "应用启动后自动拉起 mihomo", value: onOff(s.AutoStartCore), kind: "toggle", activate: func() tea.Cmd {
 			return m.setAutoStartCoreCmd(!s.AutoStartCore)
@@ -64,6 +64,11 @@ func (m *Model) settingsItems() []settingItem {
 			return nil
 		}},
 		{header: true, label: "网络与代理"},
+		{label: "代理模式", desc: "规则分流 / 全局代理 / 全部直连", value: modeLabel(snap.Mode) + "模式", kind: "edit", activate: func() tea.Cmd {
+			m.modal = newModeModal(m.snap.Mode)
+			m.resizeModal()
+			return nil
+		}},
 		{label: "系统代理", desc: snap.SystemProxyLabel + " · 指向 127.0.0.1:" + strconv.Itoa(s.MixedPort), value: onOff(snap.SystemProxy), kind: "toggle", activate: func() tea.Cmd {
 			return m.setSystemProxyCmd(!snap.SystemProxy)
 		}},
@@ -142,11 +147,10 @@ func (m *Model) settingsItems() []settingItem {
 		}},
 		{header: true, label: "界面"},
 		{label: "紧凑导航", desc: "窄终端下自动切换为顶部标签", value: onOff(s.Compact), kind: "toggle", activate: func() tea.Cmd {
-			m.busy = "保存界面设置"
-			return func() tea.Msg {
+			return m.startBusy("保存界面设置", func() tea.Msg {
 				err := m.ctrl.SetCompact(!s.Compact)
 				return actionDoneMsg{label: "保存界面设置", err: err}
-			}
+			})
 		}},
 		{label: "托盘程序", desc: "独立可执行文件 kitten-meta-tray", value: "D-Bus StatusNotifierItem", kind: "info"},
 		{label: "关于", desc: "Kitten Meta · Bubble Tea + mihomo", value: version.Version, kind: "info"},
@@ -206,7 +210,7 @@ func (m *Model) renderSettings(cw, ch int) []string {
 	for i := m.settingsScroll; i < end; i++ {
 		item := items[i]
 		if item.header {
-			lines = append(lines, mintStyle.Bold(true).Render("  "+item.label))
+			lines = append(lines, sectionHeader(item.label, cw))
 			y++
 			continue
 		}
@@ -219,7 +223,10 @@ func (m *Model) renderSettings(cw, ch int) []string {
 		}
 		m.addPageZone(0, y, cw, zoneH, func() tea.Cmd {
 			if wasSelected {
-				return items[idx].activate()
+				if items[idx].activate != nil {
+					return items[idx].activate()
+				}
+				return nil
 			}
 			m.settingsIdx = idx
 			return nil
@@ -236,7 +243,11 @@ func (m *Model) renderSettings(cw, ch int) []string {
 		leftW := lineW - valueW - 1
 		left := marker + fitPlain(label, leftW-2)
 		if selected {
-			line := selectedStyle.Render(padANSI(alignRow(left, value, lineW), lineW))
+			padW := max(1, lineW-lipgloss.Width(left)-lipgloss.Width(value))
+			row := rowStyle(cMint, true, true).Render(left) +
+				selectedBg.Render(strings.Repeat(" ", padW)) +
+				rowStyle(cFg, true, true).Render(value)
+			line := renderSelectedLine(row, lineW)
 			descLine := mutedStyle.Render("    " + fitPlain(desc, lineW-4))
 			lines = append(lines, line, descLine)
 			y += 2

@@ -16,6 +16,7 @@ type modalKind int
 const (
 	modalHelp modalKind = iota + 1
 	modalAddProfile
+	modalMode
 	modalPrompt
 	modalConfirm
 	modalCoreUpdate
@@ -59,6 +60,27 @@ func newAddProfileModal() *modal {
 		hint:     "选择一种导入方式。订阅支持 Clash / mihomo YAML 与 base64 编码。",
 		options:  []string{"远程订阅链接", "导入本地 YAML 文件", "创建手动配置", "取消"},
 		selected: 0,
+	}
+}
+
+func newModeModal(current string) *modal {
+	options := make([]string, 0, len(proxyModes)+1)
+	selected := 0
+	for i, spec := range proxyModes {
+		mark := "○"
+		if spec.key == current || (current == "" && spec.key == "rule") {
+			mark = "●"
+			selected = i
+		}
+		options = append(options, fmt.Sprintf("%s %s模式  ·  %s", mark, spec.label, spec.desc))
+	}
+	options = append(options, "[ 取消 ]")
+	return &modal{
+		kind:     modalMode,
+		title:    "切换代理模式",
+		hint:     "选择流量路由方式（也可按 m 循环切换）",
+		options:  options,
+		selected: selected,
 	}
 }
 
@@ -156,6 +178,26 @@ func (m *Model) updateModal(msg tea.Msg) tea.Cmd {
 			return m.chooseAddProfile(choice)
 		}
 		return nil
+	case modalMode:
+		switch key.String() {
+		case "esc", "q":
+			m.modal = nil
+		case "up", "k":
+			mod.selected = (mod.selected - 1 + len(mod.options)) % len(mod.options)
+		case "down", "j", "tab":
+			mod.selected = (mod.selected + 1) % len(mod.options)
+		case "1", "2", "3":
+			idx := int(key.String()[0] - '1')
+			m.modal = nil
+			return m.setModeCmd(proxyModes[idx].key)
+		case "enter":
+			choice := mod.selected
+			m.modal = nil
+			if choice >= 0 && choice < len(proxyModes) {
+				return m.setModeCmd(proxyModes[choice].key)
+			}
+		}
+		return nil
 	case modalConfirm:
 		switch key.String() {
 		case "esc", "n", "N":
@@ -231,12 +273,19 @@ func (m *Model) viewModal() string {
 	case modalPrompt:
 		body = append(body, dimStyle.Render(mod.hint), "", mod.input.View(), "", mutedStyle.Render("Enter 确认   Esc 取消"), "",
 			mutedStyle.Render("  [ 取消 ]"), mintStyle.Render("  [ 确认 ]"))
-	case modalAddProfile:
+	case modalAddProfile, modalMode:
 		body = append(body, dimStyle.Render(mod.hint), "")
 		for i, option := range mod.options {
-			if i == mod.selected {
+			isCancel := mod.kind == modalMode && i == len(mod.options)-1
+			if isCancel {
+				body = append(body, "")
+			}
+			switch {
+			case i == mod.selected:
 				body = append(body, selectedStyle.Render(" "+option+" "))
-			} else {
+			case isCancel:
+				body = append(body, dimStyle.Render(" "+option))
+			default:
 				body = append(body, fgStyle.Render(" "+option))
 			}
 		}
@@ -288,7 +337,7 @@ func (m *Model) viewModal() string {
 	panelY := (m.height - h) / 2
 	optionStart := 0
 	switch mod.kind {
-	case modalAddProfile, modalConfirm:
+	case modalAddProfile, modalMode, modalConfirm:
 		optionStart = 2
 	case modalCoreUpdate:
 		optionStart = 6
@@ -313,7 +362,11 @@ func (m *Model) viewModal() string {
 	if optionStart > 0 {
 		for i := range mod.options {
 			idx := i
-			m.addZone(panelX, panelY+1+optionStart+i, mod.width, 1, func() tea.Cmd {
+			row := optionStart + i
+			if mod.kind == modalMode && i == len(mod.options)-1 {
+				row++
+			}
+			m.addZone(panelX, panelY+1+row, mod.width, 1, func() tea.Cmd {
 				if m.modal == nil {
 					return nil
 				}

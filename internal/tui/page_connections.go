@@ -6,14 +6,13 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/cx/kitten-meta/internal/mihomo"
 )
 
 func (m *Model) renderConnections(w, h int) []string {
 	list := m.filteredConnections()
 	toolbar := alignRow(
-		dimStyle.Render(fmt.Sprintf("%d 条活动连接", len(list)))+mutedStyle.Render("  ·  "+[]string{"按主机", "按流量", "按时间"}[m.connSort]),
+		dimStyle.Render(fmt.Sprintf("%d 条活动连接", len(list)))+mutedStyle.Render("  ·  "+[]string{"按主机", "按流量", "最新连接"}[m.connSort]),
 		mutedStyle.Render(fmt.Sprintf("↓ %s  ↑ %s", humanBytes(m.metrics.DownTotal), humanBytes(m.metrics.UpTotal))), w)
 	lines := []string{panelStyle.Render(padANSI(toolbar, w))}
 	bodyH := h - 1
@@ -101,27 +100,35 @@ func connHeader(w int) string {
 
 func (m *Model) connLine(c mihomo.Connection, w int, selected bool) string {
 	cols := connColumns(w)
+	marker := "  "
+	if selected {
+		marker = "▸ "
+	}
 	host := fitPlain(c.HostLabel(), cols.host)
-	line := "  " + padANSI(host, cols.host)
+	prefix := marker + padANSI(host, cols.host)
 	if cols.network > 0 {
-		line += " " + padANSI(fitPlain(c.Metadata.Network, cols.network), cols.network)
+		prefix += " " + padANSI(fitPlain(c.Metadata.Network, cols.network), cols.network)
 	}
 	if cols.rule > 0 {
-		line += " " + padANSI(fitPlain(c.Rule, cols.rule), cols.rule)
+		prefix += " " + padANSI(fitPlain(c.Rule, cols.rule), cols.rule)
 	}
-	line += " " + padANSI(fitPlain(c.ChainLabel(), cols.chain), cols.chain)
-	line += " " + padANSI(lipgloss.NewStyle().Foreground(cMint).Render(humanBytes(c.Download)), cols.down)
-	line += " " + padANSI(lipgloss.NewStyle().Foreground(cBlue).Render(humanBytes(c.Upload)), cols.up)
+	prefix += " " + padANSI(fitPlain(c.ChainLabel(), cols.chain), cols.chain)
 	age := "—"
 	if t := c.StartedAt(); !t.IsZero() {
 		age = humanDuration(time.Since(t))
 	}
-	line += " " + padANSI(age, cols.age)
-	line = fitANSI(line, w-4)
+	fg := cFg
 	if selected {
-		return selectedStyle.Render(padANSI(line, w-4))
+		fg = cMint
 	}
-	return fgStyle.Render(line)
+	line := rowStyle(fg, selected, selected).Render(prefix) +
+		rowStyle(cMint, selected, false).Render(" "+padANSI(humanBytes(c.Download), cols.down)) +
+		rowStyle(cBlue, selected, false).Render(" "+padANSI(humanBytes(c.Upload), cols.up)) +
+		rowStyle(cDim, selected, false).Render(" "+padANSI(age, cols.age))
+	if selected {
+		return renderSelectedLine(line, w-4)
+	}
+	return fitANSI(line, w-4)
 }
 
 func (m *Model) renderConnDetail(w, h int, list []mihomo.Connection) string {

@@ -54,20 +54,52 @@ func (m *Model) View() string {
 
 func (m *Model) renderHeader() string {
 	now := time.Now().Format("15:04")
-	brand := lipgloss.NewStyle().Foreground(cMint).Bold(true).Render("KITTEN META")
+	margin := "  "
 	if m.compact {
-		brand += "  " + dot(string(m.snap.State)) + " " + lipgloss.NewStyle().Foreground(stateColor(string(m.snap.State))).Render(stateLabel(string(m.snap.State)))
+		margin = " "
 	}
-	profile := dimStyle.Render(fitPlain(emptyIf(m.snap.ProfileName, "未选择配置"), max(8, m.width/4)))
+	brand := margin + lipgloss.NewStyle().Foreground(cMint).Bold(true).Render("KITTEN META")
+	if m.compact {
+		brand += "  " + dot(string(m.snap.State)) + " " +
+			lipgloss.NewStyle().Foreground(stateColor(string(m.snap.State))).Render(stateLabel(string(m.snap.State)))
+	}
 	mode := chip(modeLabel(m.snap.Mode)+"模式", cBlue)
-	right := profile + mutedStyle.Render("  ·  ") + mode + mutedStyle.Render("  ·  ") + mutedStyle.Render(now)
-	return padANSI(alignRow(brand, right, m.width), m.width)
+	rightTail := mutedStyle.Render(" · ") + mutedStyle.Render(now) + margin
+	rightFixed := mutedStyle.Render(" · ") + mode + rightTail
+	availRight := max(0, m.width-lipgloss.Width(brand)-2)
+	right := ""
+	if profileMax := availRight - lipgloss.Width(rightFixed); profileMax >= 4 {
+		limit := min(max(8, m.width/4), profileMax)
+		profile := dimStyle.Render(fitPlain(emptyIf(m.snap.ProfileName, "未选择配置"), limit))
+		right = profile + rightFixed
+	} else {
+		right = fitANSI(mode+rightTail, availRight)
+	}
+	leftW := max(0, m.width-lipgloss.Width(right))
+	modeW := lipgloss.Width(mode)
+	modeX := m.width - lipgloss.Width(rightTail) - modeW
+	if modeW > 0 && modeX >= leftW && lipgloss.Width(right) >= lipgloss.Width(rightTail)+modeW {
+		m.addZone(modeX, 0, modeW, 1, func() tea.Cmd {
+			m.modal = newModeModal(m.snap.Mode)
+			m.resizeModal()
+			return nil
+		})
+	}
+	return padANSI(fitANSI(brand, leftW), leftW) + right
+}
+
+func tabLabel(p pageInfo, w int) string {
+	title := p.title
+	if w < 64 {
+		title = p.short
+	}
+	return fmt.Sprintf("%d %s", int(p.page)+1, title)
 }
 
 func (m *Model) addTabZones() {
 	x := 0
 	for _, p := range pages {
-		label := fmt.Sprintf("%d %s", int(p.page)+1, p.title)
+		label := tabLabel(p, m.width)
 		w := lipgloss.Width(label) + 2
 		page := p.page
 		m.addZone(x, 1, w, 1, func() tea.Cmd { return m.navigate(page, true) })
@@ -78,7 +110,7 @@ func (m *Model) addTabZones() {
 func (m *Model) addSidebarZones(sideW, bodyH int) {
 	navY := 1
 	if bodyH >= 26 {
-		navY = 5
+		navY = 7
 	}
 	for i, p := range pages {
 		page := p.page
@@ -89,7 +121,7 @@ func (m *Model) addSidebarZones(sideW, bodyH int) {
 func (m *Model) renderTabs(w int) string {
 	var parts []string
 	for _, p := range pages {
-		label := fmt.Sprintf("%d %s", int(p.page)+1, p.title)
+		label := tabLabel(p, w)
 		if p.page == m.page {
 			parts = append(parts, lipgloss.NewStyle().Reverse(true).Foreground(cMint).Bold(true).Padding(0, 1).Render(label))
 		} else {
@@ -101,14 +133,13 @@ func (m *Model) renderTabs(w int) string {
 }
 
 func (m *Model) renderSidebar(w, h int) string {
+	innerW := max(8, w-2)
+	sep := lipgloss.NewStyle().Foreground(cBorder).Render("│") + " "
 	top := make([]string, 0, h)
 	if h >= 26 {
-		top = append(top,
-			sidebarArt(w, "/\\_/\\", cFg),
-			sidebarArt(w, "( o.o )", cFg),
-			sidebarArt(w, " > ^ <", cFg),
-			"",
-		)
+		top = append(top, "")
+		top = append(top, renderSidebarCat(innerW, string(m.snap.State))...)
+		top = append(top, "")
 	}
 	for _, p := range pages {
 		active := p.page == m.page
@@ -116,23 +147,32 @@ func (m *Model) renderSidebar(w, h int) string {
 		if active {
 			gutter = "▌ "
 		}
-		label := fmt.Sprintf("%s%d  %s %s", gutter, int(p.page)+1, p.icon, p.title)
+		label := fmt.Sprintf("%s%d %s %s", gutter, int(p.page)+1, p.icon, p.title)
 		if active {
-			top = append(top, activeNavStyle.Render(padANSI(fitPlain(label, w), w)))
+			top = append(top, activeNavStyle.Render(padANSI(fitPlain(label, innerW), innerW)))
 		} else {
-			top = append(top, dimStyle.Render(padANSI(fitPlain(label, w), w)))
+			top = append(top, dimStyle.Render(padANSI(fitPlain(label, innerW), innerW)))
 		}
 	}
 	var footer []string
 	if h >= 20 {
 		footer = append(footer, "")
-		footer = append(footer, sidebarLine(" "+strings.Repeat("─", max(4, w-2)), cBorder))
+		footer = append(footer, sidebarLine(" "+strings.Repeat("─", max(4, innerW-2)), cBorder))
 		footer = append(footer, sidebarLine(" "+dot(string(m.snap.State))+" "+stateLabel(string(m.snap.State)), cFg))
 		footer = append(footer, sidebarLine(" ↓ "+humanSpeed(m.metrics.Down), cMint))
 		footer = append(footer, sidebarLine(" ↑ "+humanSpeed(m.metrics.Up), cBlue))
-		if m.snap.State == controller.StateError && m.snap.Error != "" {
-			footer = append(footer, sidebarLine(" ! "+fitPlain(firstLine(m.snap.Error), w-3), cCoral))
+		var extras []string
+		if m.settings.TUN {
+			extras = append(extras, " "+amberStyle.Render("TUN"))
 		}
+		if m.snap.State == controller.StateError && m.snap.Error != "" {
+			extras = append(extras, sidebarLine(" ! "+fitPlain(firstLine(m.snap.Error), innerW-3), cCoral))
+		}
+		if len(extras) == 0 {
+			// Keep one blank row below speed lines so connection info does not sit flush against the bottom.
+			extras = append(extras, "")
+		}
+		footer = append(footer, extras...)
 	}
 	lines := top
 	if len(lines)+len(footer) <= h {
@@ -147,13 +187,36 @@ func (m *Model) renderSidebar(w, h int) string {
 		lines = lines[:h]
 	}
 	for i := range lines {
-		lines[i] = padANSI(lines[i], w)
+		lines[i] = padANSI(lines[i], innerW) + sep
 	}
 	return strings.Join(lines, "\n")
 }
 
-func sidebarArt(w int, text string, color lipgloss.Color) string {
-	return lipgloss.NewStyle().Foreground(color).Render(center(text, w))
+func renderSidebarCat(w int, state string) []string {
+	fg := cBlue
+	switch state {
+	case "starting", "stopping":
+		fg = cAmber
+	case "error":
+		fg = cCoral
+	case "running":
+		fg = cBlue
+	default:
+		fg = cMuted
+	}
+	st := lipgloss.NewStyle().Foreground(fg)
+	// Fixed 12-column sprite preserves relative alignment across all four rows when centered.
+	art := []string{
+		" █▄▄█       ",
+		"█▀██▀█     ▄",
+		" ████▄▄▄  █ ",
+		" ██▀▀▀███▄▀ ",
+	}
+	lines := make([]string, len(art))
+	for i, row := range art {
+		lines[i] = center(st.Render(row), w)
+	}
+	return lines
 }
 
 func sidebarLine(text string, color lipgloss.Color) string {
@@ -165,18 +228,22 @@ func (m *Model) renderContent(w, h int) []string {
 		return nil
 	}
 	info := m.page.info()
-	title := lipgloss.NewStyle().Foreground(cFg).Background(cBg).Bold(true).Render(info.title)
-	subtitle := dimStyle.Render(info.subtitle)
-	left := title + "  " + subtitle
-	if m.width < 100 {
-		left = title + "  " + dimStyle.Render(fitPlain(info.subtitle, max(10, w-10)))
+	margin := ""
+	if m.compact {
+		margin = " "
 	}
+	title := lipgloss.NewStyle().Foreground(cFg).Bold(true).Render(info.title)
+	subtitleText := info.subtitle
+	if m.width < 100 {
+		subtitleText = fitPlain(info.subtitle, max(10, w-lipgloss.Width(title)-len(margin)*2-4))
+	}
+	left := margin + title + "  " + mutedStyle.Render(subtitleText)
 	right := ""
 	if m.search != "" {
-		right = chip("/ "+fitPlain(m.search, 18), cAmber)
+		right = chip("/ "+fitPlain(m.search, 18), cAmber) + margin
 	}
 	header := padANSI(alignRow(left, right, w), w)
-	rule := mutedStyle.Render(strings.Repeat("─", w))
+	rule := lipgloss.NewStyle().Foreground(cBorder).Render(strings.Repeat("─", w))
 	bodyH := h - 2
 	var body []string
 	switch m.page {
@@ -210,17 +277,20 @@ func (m *Model) renderFooter() string {
 	var left, right string
 	switch {
 	case m.cmdMode:
-		left = ":" + m.cmdInput.View()
-		right = "Enter 执行 · Esc 取消"
+		left = " " + keyCapStyle.Render(":") + m.cmdInput.View()
+		right = mutedStyle.Render("Enter 执行 · Esc 取消 ")
 	case m.searchMode:
-		left = "/" + m.searchInput.View()
-		right = "Enter 确认 · Esc 清除"
+		left = " " + keyCapStyle.Render("/") + m.searchInput.View()
+		right = mutedStyle.Render("Enter 确认 · Esc 清除 ")
 	default:
 		left = m.footerHints()
 		right = m.footerStatus()
+		if right != "" {
+			right = right + " "
+		}
 		if right != "" && lipgloss.Width(left)+lipgloss.Width(right) > m.width {
-			left = right
-			right = "? 帮助"
+			left = " " + strings.TrimLeft(right, " ")
+			right = hintPair("?", "帮助") + " "
 		}
 	}
 	if m.cmdMode || m.searchMode {
@@ -237,42 +307,45 @@ func (m *Model) renderFooter() string {
 }
 
 func (m *Model) footerHints() string {
+	join := func(pairs ...string) string {
+		return " " + strings.Join(pairs, "  ")
+	}
 	if m.compact {
 		switch m.page {
 		case PageOverview:
-			return " s 代理  t TUN  l LAN  S 开关  ? 帮助  : 命令"
+			return join(hintPair("s", "代理"), hintPair("t", "TUN"), hintPair("l", "LAN"), hintPair("S", "启停"), hintPair("?", "帮助"))
 		case PageProxies:
-			return " ↑↓ 选择  Tab 列  Enter 使用  t 测速  / 搜索"
+			return join(hintPair("↑↓", "选择"), hintPair("←→", "切列"), hintPair("Enter", "使用"), hintPair("t", "测速"), hintPair("o", "排序"))
 		case PageProfiles:
-			return " n 新增  Enter 使用  u 更新  e 编辑  d 删除"
+			return join(hintPair("n", "新增"), hintPair("Enter", "使用"), hintPair("u", "更新"), hintPair("e", "编辑"), hintPair("R", "重命名"), hintPair("d", "删除"))
 		case PageConnections:
-			return " ↑↓ 选择  x 关闭  X 全断  o 排序  / 搜索"
+			return join(hintPair("↑↓", "选择"), hintPair("x", "关闭"), hintPair("X", "全断"), hintPair("o", "排序"), hintPair("/", "搜索"))
 		case PageRules:
-			return " ↑↓ 选择  PgUp/PgDn  / 搜索  r 刷新"
+			return join(hintPair("↑↓", "选择"), hintPair("PgUp/Dn", "翻页"), hintPair("/", "搜索"), hintPair("r", "刷新"))
 		case PageLogs:
-			return " 1–4 级别  p 暂停  f 跟随  c 清空  / 搜索"
+			return join(hintPair("1–4", "级别"), hintPair("p", "暂停"), hintPair("f", "跟随"), hintPair("c", "清空"), hintPair("/", "搜索"))
 		case PageSettings:
-			return " ↑↓ 选择  Enter 编辑  i 内核  y 授权  R 重启"
+			return join(hintPair("↑↓", "选择"), hintPair("Enter", "编辑"), hintPair("i", "内核"), hintPair("y", "授权"), hintPair("R", "重启"))
 		}
 	}
-	base := " ? 帮助   / 搜索   : 命令   q 关闭界面"
+	base := []string{hintPair("?", "帮助"), hintPair("/", "搜索"), hintPair(":", "命令"), hintPair("q", "退出")}
 	switch m.page {
 	case PageOverview:
-		return " s 系统代理  t TUN  l 局域网  a 开机启动  S 启动/停止  i 更新内核" + base
+		return join(hintPair("s", "代理"), hintPair("t", "TUN"), hintPair("l", "局域网"), hintPair("c", "复制变量"), hintPair("S", "启停"), hintPair("?", "帮助"), hintPair("q", "退出"))
 	case PageProxies:
-		return " ↑↓ 选择  Tab 切换组/节点  Enter 使用  t 测速  T 测组  r 刷新" + base
+		return join(append([]string{hintPair("↑↓", "选择"), hintPair("←→", "切列"), hintPair("Enter", "使用"), hintPair("t", "测速"), hintPair("T", "测组"), hintPair("o", "排序")}, base...)...)
 	case PageProfiles:
-		return " n 新增  Enter 使用  u 更新  e 编辑  d 删除  R 重命名  a 自动更新" + base
+		return join(append([]string{hintPair("n", "新增"), hintPair("Enter", "使用"), hintPair("u", "更新"), hintPair("e", "编辑"), hintPair("R", "重命名"), hintPair("d", "删除")}, base...)...)
 	case PageConnections:
-		return " ↑↓ 选择  x 关闭  X 全部断开  o 排序  r 刷新" + base
+		return join(append([]string{hintPair("↑↓", "选择"), hintPair("x", "关闭"), hintPair("X", "全断"), hintPair("o", "排序"), hintPair("r", "刷新")}, base...)...)
 	case PageRules:
-		return " ↑↓ 选择  PgUp/PgDn 翻页  r 刷新" + base
+		return join(append([]string{hintPair("↑↓", "选择"), hintPair("PgUp/Dn", "翻页"), hintPair("r", "刷新")}, base...)...)
 	case PageLogs:
-		return " 1–4 级别  p 暂停  f 跟随  c 清空  s 导出" + base
+		return join(append([]string{hintPair("1–4", "级别"), hintPair("p", "暂停"), hintPair("f", "跟随"), hintPair("c", "清空"), hintPair("s", "导出")}, base...)...)
 	case PageSettings:
-		return " ↑↓ 选择  Enter 切换/编辑  i 更新内核  y 授权 TUN  R 重启" + base
+		return join(append([]string{hintPair("↑↓", "选择"), hintPair("Enter", "切换/编辑"), hintPair("i", "内核"), hintPair("y", "授权"), hintPair("R", "重启")}, base...)...)
 	}
-	return base
+	return join(base...)
 }
 
 func (m *Model) footerStatus() string {
@@ -287,7 +360,7 @@ func (m *Model) footerStatus() string {
 		} else if m.toast.Level == "success" {
 			color = cMint
 		}
-		return lipgloss.NewStyle().Foreground(color).Render("● " + firstLine(m.toast.Text))
+		return lipgloss.NewStyle().Foreground(color).Render("● " + sanitize(firstLine(m.toast.Text)))
 	}
 	if m.pendingRestart {
 		return amberStyle.Render("● 设置待重启生效（R）")

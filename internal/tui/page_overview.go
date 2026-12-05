@@ -7,13 +7,13 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/cx/kitten-meta/internal/controller"
-	"github.com/cx/kitten-meta/internal/system"
 )
 
 func (m *Model) renderOverview(w, h int) []string {
 	lines := make([]string, 0, h)
 	heroH := 5
-	if m.snap.State == controller.StateStopped || m.snap.State == controller.StateError || m.snap.State == controller.StateStarting {
+	hasSub := m.snap.State == controller.StateRunning && m.snap.Subscription.Total > 0 && h >= 22
+	if m.snap.State == controller.StateStopped || m.snap.State == controller.StateError || m.snap.State == controller.StateStarting || hasSub {
 		heroH = 6
 	}
 	if h < 16 {
@@ -25,9 +25,9 @@ func (m *Model) renderOverview(w, h int) []string {
 		return lines[:h]
 	}
 
-	statH := 5
+	statH := 4
 	if w < 58 {
-		statH = 10
+		statH = 8
 	}
 	stats := m.overviewStats(w, statH)
 	lines = appendBlock(lines, stats)
@@ -36,7 +36,7 @@ func (m *Model) renderOverview(w, h int) []string {
 	}
 
 	quickH := 3
-	if w < 78 {
+	if w < quickSingleRowMinW {
 		quickH = 4
 	}
 	quickY := len(lines)
@@ -47,8 +47,8 @@ func (m *Model) renderOverview(w, h int) []string {
 	}
 
 	remaining := h - len(lines)
-	if remaining >= 7 && w >= 44 {
-		chartH := min(6, remaining)
+	if remaining >= 5 && w >= 44 {
+		chartH := min(5, remaining)
 		chart := box("实时流量", w, chartH, renderTrafficChart(m.history, w-4, chartH-2), cBorder, cPanel)
 		lines = appendBlock(lines, chart)
 		remaining = h - len(lines)
@@ -70,9 +70,20 @@ func (m *Model) overviewHero(w, h int) string {
 	if m.snap.State == controller.StateRunning {
 		uptime = " · 已运行 " + humanDuration(m.snap.Uptime)
 	}
-	line1 := dot(string(m.snap.State)) + " " +
+	statusLeft := dot(string(m.snap.State)) + " " +
 		lipgloss.NewStyle().Foreground(border).Bold(true).Render(stateLabel(string(m.snap.State))) +
 		dimStyle.Render(uptime)
+	innerW := w - 4
+	modeText, pills := renderModePills(m.snap.Mode, innerW >= 62)
+	line1 := statusLeft
+	if lipgloss.Width(statusLeft)+2+lipgloss.Width(modeText) <= innerW && lipgloss.Width(modeText) <= innerW/2 {
+		line1 = alignRow(statusLeft, modeText, innerW)
+		statusW := min(max(10, lipgloss.Width(statusLeft)), max(1, innerW-lipgloss.Width(modeText)-2))
+		m.addPageZone(2, 1, statusW, 1, func() tea.Cmd { return m.toggleCoreCmd() })
+		m.addModePillZones(2+innerW-lipgloss.Width(modeText), 1, pills)
+	} else {
+		m.addPageZone(2, 1, max(10, innerW), 1, func() tea.Cmd { return m.toggleCoreCmd() })
+	}
 	node := emptyIf(m.snap.CurrentNode, "—")
 	group := emptyIf(m.snap.CurrentGroup, "未选择策略组")
 	line2 := dimStyle.Render("当前节点  ") + fgStyle.Render(fitPlain(node, max(12, w/3))) +
@@ -88,6 +99,9 @@ func (m *Model) overviewHero(w, h int) string {
 		line4 = dimStyle.Render("按 Enter 启动内核，或到「订阅」页导入机场订阅。")
 	} else if m.snap.State == controller.StateStarting {
 		line4 = amberStyle.Render("正在校验配置并等待控制器就绪…")
+	} else if sub := m.snap.Subscription; sub.Total > 0 {
+		used := sub.Upload + sub.Download
+		line4 = dimStyle.Render("订阅流量  ") + fgStyle.Render(fmt.Sprintf("%s / %s · %s", humanBytes(used), humanBytes(sub.Total), expiryText(sub.Expire)))
 	}
 	body := []string{line1, line2, line3}
 	if h > 5 {
@@ -112,14 +126,14 @@ func (m *Model) overviewStats(w, h int) string {
 		gap := 1
 		cw := (w - gap) / 2
 		row1 := lipgloss.JoinHorizontal(lipgloss.Top,
-			statCard(items[0], cw, 5),
+			statCard(items[0], cw, 4),
 			strings.Repeat(" ", gap),
-			statCard(items[1], cw, 5),
+			statCard(items[1], cw, 4),
 		)
 		row2 := lipgloss.JoinHorizontal(lipgloss.Top,
-			statCard(items[2], cw, 5),
+			statCard(items[2], cw, 4),
 			strings.Repeat(" ", gap),
-			statCard(items[3], cw, 5),
+			statCard(items[3], cw, 4),
 		)
 		return row1 + "\n" + row2
 	}
@@ -145,49 +159,49 @@ func statCard(item struct {
 }, w, h int) string {
 	body := []string{
 		dimStyle.Render(item.label),
-		"",
 		lipgloss.NewStyle().Foreground(item.color).Bold(true).Render(fitPlain(item.value, max(4, w-4))),
 	}
 	return box("", w, h, body, cBorder, cPanel)
 }
 
+const quickSingleRowMinW = 82
+
 func (m *Model) overviewQuick(w, h, baseY int) string {
 	s := m.settings
 	toggle := func(key, label string, on bool, color lipgloss.Color) string {
-		state := "○ 关"
+		state := mutedStyle.Render("○ 关")
 		if on {
-			state = "● 开"
+			state = lipgloss.NewStyle().Foreground(color).Bold(true).Render("● 开")
 		}
-		return lipgloss.NewStyle().Foreground(cMuted).Render("["+key+"] ") +
-			fgStyle.Render(label) + " " +
-			lipgloss.NewStyle().Foreground(color).Render(state)
+		return keyCapStyle.Render("["+key+"]") + " " + fgStyle.Render(label) + " " + state
 	}
 	items := []string{
 		toggle("s", "系统代理", m.snap.SystemProxy, cMint),
 		toggle("t", "TUN", s.TUN, cAmber),
 		toggle("l", "局域网", s.AllowLAN, cBlue),
-		toggle("a", "开机启动", system.AutostartEnabled(), cPurple),
+		toggle("a", "开机启动", m.autostart, cPurple),
 	}
 	actions := []func() tea.Cmd{
 		func() tea.Cmd { return m.setSystemProxyCmd(!m.snap.SystemProxy) },
 		func() tea.Cmd { return m.setTUNCmd(!s.TUN) },
 		func() tea.Cmd { return m.setLANCmd(!s.AllowLAN) },
-		func() tea.Cmd { return m.setAutostartCmd(!system.AutostartEnabled()) },
+		func() tea.Cmd { return m.setAutostartCmd(!m.autostart) },
 	}
+	twoRows := w < quickSingleRowMinW
 	var body []string
-	if w < 78 {
+	if twoRows {
 		body = []string{items[0] + "    " + items[1], items[2] + "    " + items[3]}
 	} else {
 		body = []string{strings.Join(items, "     ")}
 	}
-	// Register click zones for the four switches.
-	if w < 78 {
-		m.addPageZone(0, baseY+1, lipgloss.Width(items[0]), 1, actions[0])
-		m.addPageZone(lipgloss.Width(items[0])+4, baseY+1, lipgloss.Width(items[1]), 1, actions[1])
-		m.addPageZone(0, baseY+2, lipgloss.Width(items[2]), 1, actions[2])
-		m.addPageZone(lipgloss.Width(items[2])+4, baseY+2, lipgloss.Width(items[3]), 1, actions[3])
+	// Register click zones for the four switches, accounting for the "│ " border.
+	if twoRows {
+		m.addPageZone(2, baseY+1, lipgloss.Width(items[0]), 1, actions[0])
+		m.addPageZone(2+lipgloss.Width(items[0])+4, baseY+1, lipgloss.Width(items[1]), 1, actions[1])
+		m.addPageZone(2, baseY+2, lipgloss.Width(items[2]), 1, actions[2])
+		m.addPageZone(2+lipgloss.Width(items[2])+4, baseY+2, lipgloss.Width(items[3]), 1, actions[3])
 	} else {
-		x := 0
+		x := 2
 		for i, item := range items {
 			m.addPageZone(x, baseY+1, lipgloss.Width(item), 1, actions[i])
 			x += lipgloss.Width(item) + 5

@@ -7,7 +7,6 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 )
 
 // Palette: a warm ink console rather than a copy of the GTK client.
@@ -39,11 +38,47 @@ var (
 	blueStyle      = lipgloss.NewStyle().Foreground(cBlue)
 	purpleStyle    = lipgloss.NewStyle().Foreground(cPurple)
 	selectedStyle  = lipgloss.NewStyle().Background(cPanelHi).Foreground(cMint).Bold(true)
+	selectedBg     = lipgloss.NewStyle().Background(cPanelHi)
 	sidebarStyle   = lipgloss.NewStyle().Foreground(cFg)
 	activeNavStyle = lipgloss.NewStyle().Background(cPanelHi).Foreground(cMint).Bold(true)
 	panelStyle     = lipgloss.NewStyle().Foreground(cFg)
 	panelHiStyle   = lipgloss.NewStyle().Foreground(cFg)
+	keyCapStyle    = lipgloss.NewStyle().Foreground(cBlue).Bold(true)
 )
+
+func hintPair(key, label string) string {
+	return keyCapStyle.Render(key) + " " + dimStyle.Render(label)
+}
+
+func rowStyle(fg lipgloss.Color, selected, bold bool) lipgloss.Style {
+	st := lipgloss.NewStyle().Foreground(fg)
+	if selected {
+		st = st.Background(cPanelHi)
+	}
+	if bold {
+		st = st.Bold(true)
+	}
+	return st
+}
+
+func renderSelectedLine(s string, w int) string {
+	s = fitANSI(s, w)
+	pad := w - lipgloss.Width(s)
+	if pad > 0 {
+		s += selectedBg.Render(strings.Repeat(" ", pad))
+	}
+	return s
+}
+
+func sectionHeader(title string, w int) string {
+	prefix := mintStyle.Bold(true).Render("  " + title)
+	pw := lipgloss.Width(prefix)
+	rest := max(0, w-pw-2)
+	if rest < 4 {
+		return prefix
+	}
+	return prefix + " " + lipgloss.NewStyle().Foreground(cBorder).Render(strings.Repeat("─", rest))
+}
 
 func stateColor(state string) lipgloss.Color {
 	switch state {
@@ -73,15 +108,62 @@ func stateLabel(state string) string {
 	}
 }
 
+type modeSpec struct {
+	key   string
+	label string
+	desc  string
+}
+
+var proxyModes = []modeSpec{
+	{key: "rule", label: "规则", desc: "按规则分流（推荐）"},
+	{key: "global", label: "全局", desc: "全部流量走 GLOBAL 策略组"},
+	{key: "direct", label: "直连", desc: "全部流量直接连接，不经代理"},
+}
+
+type modePill struct {
+	mode string
+	xOff int
+	w    int
+}
+
 func modeLabel(mode string) string {
-	switch mode {
-	case "global":
-		return "全局"
-	case "direct":
-		return "直连"
-	default:
-		return "规则"
+	for _, spec := range proxyModes {
+		if spec.key == mode {
+			return spec.label
+		}
 	}
+	return "规则"
+}
+
+func renderModePills(active string, withPrefix bool) (string, []modePill) {
+	if active != "global" && active != "direct" {
+		active = "rule"
+	}
+	var b strings.Builder
+	xOff := 0
+	if withPrefix {
+		prefix := dimStyle.Render("模式 ")
+		b.WriteString(prefix)
+		xOff += lipgloss.Width(prefix)
+	}
+	pills := make([]modePill, 0, len(proxyModes))
+	for i, spec := range proxyModes {
+		if i > 0 {
+			b.WriteByte(' ')
+			xOff++
+		}
+		var rendered string
+		if spec.key == active {
+			rendered = lipgloss.NewStyle().Background(cPanelHi).Foreground(cBlue).Bold(true).Render("[" + spec.label + "]")
+		} else {
+			rendered = dimStyle.Render("[" + spec.label + "]")
+		}
+		pw := lipgloss.Width(rendered)
+		pills = append(pills, modePill{mode: spec.key, xOff: xOff, w: pw})
+		b.WriteString(rendered)
+		xOff += pw
+	}
+	return b.String(), pills
 }
 
 func levelColor(level string) lipgloss.Color {
@@ -150,7 +232,7 @@ func box(title string, w, h int, body []string, borderColor lipgloss.Color, bg l
 		top = border.Render("╭" + strings.Repeat("─", w-2) + "╮")
 	} else {
 		title = fitPlain(title, max(0, w-6))
-		dashes := w - 5 - runewidth.StringWidth(title)
+		dashes := w - 5 - ansi.StringWidth(title)
 		if dashes < 0 {
 			dashes = 0
 		}
@@ -186,19 +268,62 @@ func flatBox(w, h int, body []string, bg lipgloss.Color) string {
 	return strings.Join(lines, "\n")
 }
 
+func isEmojiRune(r rune) bool {
+	switch {
+	case r >= 0x1F000 && r <= 0x1FAFF:
+		return true
+	case r >= 0xE0020 && r <= 0xE007F:
+		return true
+	case r == 0xFE0E || r == 0xFE0F || r == 0x200D || r == 0x20E3:
+		return true
+	case r >= 0x2600 && r <= 0x26FF:
+		return r != 0x2699
+	case r >= 0x2700 && r <= 0x27BF:
+		return r != 0x2713 && r != 0x2715 && r != 0x2717
+	case r >= 0x2B00 && r <= 0x2BFF:
+		return true
+	case r >= 0x231A && r <= 0x23FF:
+		return true
+	default:
+		return false
+	}
+}
+
 func sanitize(s string) string {
 	var b strings.Builder
+	b.Grow(len(s))
+	skipSpaceAfterEmoji := false
+	hasVisible := false
 	for _, r := range s {
 		switch {
 		case r == '\n' || r == '\t':
-			b.WriteByte(' ')
+			if !skipSpaceAfterEmoji {
+				b.WriteByte(' ')
+				hasVisible = true
+			}
+			skipSpaceAfterEmoji = false
 		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):
 			continue
+		case isEmojiRune(r):
+			if b.Len() == 0 || strings.HasSuffix(b.String(), " ") {
+				skipSpaceAfterEmoji = true
+			}
+		case r == ' ':
+			if skipSpaceAfterEmoji {
+				continue
+			}
+			b.WriteByte(' ')
 		default:
+			skipSpaceAfterEmoji = false
 			b.WriteRune(r)
+			hasVisible = true
 		}
 	}
-	return b.String()
+	out := strings.TrimRight(b.String(), " ")
+	if out == "" && strings.TrimSpace(s) != "" && !hasVisible {
+		return "—"
+	}
+	return out
 }
 
 func fitPlain(s string, w int) string {
@@ -206,13 +331,13 @@ func fitPlain(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	if runewidth.StringWidth(s) <= w {
+	if ansi.StringWidth(s) <= w {
 		return s
 	}
 	if w == 1 {
 		return "…"
 	}
-	return runewidth.Truncate(s, w-1, "") + "…"
+	return ansi.Truncate(s, w, "…")
 }
 
 func fitANSI(s string, w int) string {
@@ -338,10 +463,12 @@ func expiryText(unix int64) string {
 }
 
 func truncateMiddle(s string, w int) string {
+	s = sanitize(s)
 	if w <= 0 {
 		return ""
 	}
-	if runewidth.StringWidth(s) <= w {
+	total := ansi.StringWidth(s)
+	if total <= w {
 		return s
 	}
 	if w < 5 {
@@ -349,7 +476,11 @@ func truncateMiddle(s string, w int) string {
 	}
 	left := (w - 1) / 2
 	right := w - 1 - left
-	return runewidth.Truncate(s, left, "") + "…" + runewidth.TruncateLeft(s, runewidth.StringWidth(s)-right, "")
+	out := ansi.Truncate(s, left, "") + "…" + ansi.TruncateLeft(s, total-right, "")
+	if ansi.StringWidth(out) > w {
+		return ansi.Truncate(out, w, "")
+	}
+	return out
 }
 
 func max(a, b int) int {

@@ -56,6 +56,7 @@ type Backend interface {
 	SelectProfile(id string) error
 	SaveProfileContent(id, text string) error
 	RenameProfile(id, name string) error
+	MoveProfile(id string, delta int) error
 	ExportProfile(id, destination string) error
 
 	TestProxy(name string) (int, error)

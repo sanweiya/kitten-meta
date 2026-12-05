@@ -36,9 +36,19 @@ func (m *Model) renderProxies(w, h int) []string {
 		gw = max(12, w-25)
 		nodeW = w - gw - 1
 	}
-	toolbar := alignRow(
-		dimStyle.Render(fmt.Sprintf("%d 个策略组", len(m.proxies.Groups))),
-		mutedStyle.Render(fmt.Sprintf("%d 个节点", len(m.visibleNodes()))), w)
+	sortLabel := []string{"默认顺序", "延迟优先", "按名称"}[m.proxySort%3]
+	leftInfo := dimStyle.Render(fmt.Sprintf("%d 个策略组", len(m.proxies.Groups))) + mutedStyle.Render("  ·  "+sortLabel)
+	if w >= 68 {
+		leftInfo += mutedStyle.Render(fmt.Sprintf("  ·  %d 个节点", len(m.visibleNodes())))
+	}
+	modeText, pills := renderModePills(m.snap.Mode, w >= 74)
+	var toolbar string
+	if lipgloss.Width(leftInfo)+2+lipgloss.Width(modeText) <= w && lipgloss.Width(modeText) <= w/2 {
+		toolbar = alignRow(leftInfo, modeText, w)
+		m.addModePillZones(w-lipgloss.Width(modeText), 0, pills)
+	} else {
+		toolbar = alignRow(leftInfo, mutedStyle.Render(fmt.Sprintf("%d 个节点", len(m.visibleNodes()))), w)
+	}
 	lines := []string{panelStyle.Render(padANSI(toolbar, w))}
 	contentH := h - 1
 	groupBorder := cBorder
@@ -71,12 +81,11 @@ func (m *Model) renderProxyGroups(w, h int, border lipgloss.Color, baseY int) st
 		idx := i
 		m.addPageZone(0, baseY+1+(i-m.proxyGroupScroll), w, 1, func() tea.Cmd {
 			m.proxyFocus = 0
-			m.proxyGroupIdx = idx
-			m.syncProxySelection()
+			m.selectProxyGroup(idx)
 			return nil
 		})
 		if i == m.proxyGroupIdx {
-			body = append(body, selectedStyle.Render(padANSI(line, w-4)))
+			body = append(body, renderSelectedLine(selectedStyle.Render(fitPlain(line, w-4)), w-4))
 		} else {
 			body = append(body, fgStyle.Render(line))
 		}
@@ -111,15 +120,16 @@ func (m *Model) renderProxyNodes(w, h int, border lipgloss.Color, baseX, baseY i
 			idx := i
 			wasSelected := i == m.proxyNodeIdx
 			groupName := group
+			nodeName := nodes[i].Name
 			m.addPageZone(baseX, baseY+3+(i-m.proxyNodeScroll), w, 1, func() tea.Cmd {
 				m.proxyFocus = 1
-				m.proxyNodeIdx = idx
+				m.selectProxyNode(idx)
 				if wasSelected {
 					if m.currentGroupAuto() {
 						m.setToast("info", "自动策略组由内核选择节点，不能手动切换")
 						return nil
 					}
-					return m.selectProxyCmd(groupName, nodes[idx].Name)
+					return m.selectProxyCmd(groupName, nodeName)
 				}
 				return nil
 			})
@@ -163,31 +173,47 @@ func (m *Model) proxyNodeLine(p mihomo.Proxy, w int, selected, current bool) str
 	}
 	delay := p.Delay()
 	delayText := "—"
+	delayCol := delayColor(delay)
 	if delay > 0 {
 		delayText = fmt.Sprintf("%d ms", delay)
+	} else if len(p.History) > 0 && !p.IsGroup() {
+		delayText = "超时"
+		delayCol = cCoral
 	} else if p.IsGroup() {
-		delayText = "组"
+		if targetDelay := m.effectiveDelay(p); targetDelay > 0 {
+			delay = targetDelay
+			delayText = fmt.Sprintf("%d ms", targetDelay)
+			delayCol = delayColor(targetDelay)
+		} else {
+			delayText = "组"
+		}
 	}
 	state := ""
 	if current {
 		state = "●"
 	}
-	line := marker + " " + padANSI(fitPlain(p.Name, nameW), nameW)
-	if typeW > 0 {
-		line += " " + padANSI(fitPlain(nodeTypeLabel(p.Type), typeW), typeW)
-	}
-	line += " " + padANSI(lipgloss.NewStyle().Foreground(delayColor(delay)).Render(delayText), delayW)
-	if stateW > 0 {
-		line += " " + padANSI(lipgloss.NewStyle().Foreground(cMint).Render(state), stateW)
-	}
-	line = fitANSI(line, w-4)
+	nameColor := cFg
 	if selected {
-		return selectedStyle.Render(padANSI(line, w-4))
+		nameColor = cMint
+	} else if current {
+		nameColor = cMint
 	}
-	if current {
-		return lipgloss.NewStyle().Foreground(cMint).Render(line)
+	line := rowStyle(nameColor, selected, selected || current).Render(marker+" "+padANSI(fitPlain(p.Name, nameW), nameW))
+	if typeW > 0 {
+		typeColor := cDim
+		if current && !selected {
+			typeColor = cMint
+		}
+		line += rowStyle(typeColor, selected, false).Render(" " + padANSI(fitPlain(nodeTypeLabel(p.Type), typeW), typeW))
 	}
-	return fgStyle.Render(line)
+	line += rowStyle(delayCol, selected, false).Render(" " + padANSI(delayText, delayW))
+	if stateW > 0 {
+		line += rowStyle(cMint, selected, current).Render(" " + padANSI(state, stateW))
+	}
+	if selected {
+		return renderSelectedLine(line, w-4)
+	}
+	return fitANSI(line, w-4)
 }
 
 func nodeTypeLabel(t string) string {

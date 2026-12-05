@@ -88,13 +88,17 @@ func ruleHeader(w int) string {
 
 func (m *Model) ruleLine(i int, r mihomo.Rule, w int, selected bool) string {
 	c := ruleColumns(w)
-	line := "  " + padANSI(fmt.Sprintf("%d", i+1), c.index) +
+	marker := "  "
+	if selected {
+		marker = "▸ "
+	}
+	line := marker + padANSI(fmt.Sprintf("%d", i+1), c.index) +
 		" " + padANSI(fitPlain(r.Type, c.typ), c.typ) +
 		" " + padANSI(fitPlain(r.Payload, c.payload), c.payload) +
 		" " + padANSI(fitPlain(r.Proxy, c.proxy), c.proxy)
 	line = fitANSI(line, w-4)
 	if selected {
-		return selectedStyle.Render(padANSI(line, w-4))
+		return renderSelectedLine(selectedStyle.Render(line), w-4)
 	}
 	return fgStyle.Render(line)
 }

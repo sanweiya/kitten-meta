@@ -13,15 +13,18 @@ import (
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/core"
+	"github.com/cx/kitten-meta/internal/system"
 )
 
 type tickMsg time.Time
+type spinnerTickMsg time.Time
 type eventMsg controller.Event
 type profilesMsg []controller.ProfileSummary
 type actionDoneMsg struct {
-	label string
-	err   error
-	info  string
+	label        string
+	err          error
+	info         string
+	restoreMouse bool
 }
 type coreUpdateMsg struct {
 	rel core.Release
@@ -42,13 +45,9 @@ type execEditorMsg struct {
 }
 type refreshedMsg struct{}
 type reconcileMsg struct {
-	settings config.Settings
-	snap     controller.Snapshot
-}
-type profilePreviewMsg struct {
-	id    string
-	lines []string
-	err   error
+	settings  config.Settings
+	snap      controller.Snapshot
+	autostart bool
 }
 
 // NavigateMsg asks the running TUI to switch pages.
@@ -60,11 +59,19 @@ type ShowMsg struct{}
 // QuitMsg asks the running TUI to exit.
 type QuitMsg struct{}
 
-func (m *Model) run(label string, fn func() error) tea.Cmd {
+func (m *Model) startBusy(label string, cmd tea.Cmd) tea.Cmd {
 	m.busy = label
-	return func() tea.Msg {
-		return actionDoneMsg{label: label, err: fn()}
+	if !m.spinnerActive {
+		m.spinnerActive = true
+		return tea.Batch(cmd, spinnerTickCmd())
 	}
+	return cmd
+}
+
+func (m *Model) run(label string, fn func() error) tea.Cmd {
+	return m.startBusy(label, func() tea.Msg {
+		return actionDoneMsg{label: label, err: fn()}
+	})
 }
 
 func (m *Model) toggleCoreCmd() tea.Cmd {
@@ -143,10 +150,9 @@ func (m *Model) setSilentStartCmd(enabled bool) tea.Cmd {
 }
 
 func (m *Model) setShowTrayCmd(enabled bool) tea.Cmd {
-	m.busy = "设置托盘"
-	return func() tea.Msg {
+	return m.startBusy("设置托盘", func() tea.Msg {
 		return actionDoneMsg{label: "设置托盘", err: m.ctrl.SetShowTray(enabled)}
-	}
+	})
 }
 
 // reconcileCmd re-reads the authoritative settings and snapshot after an
@@ -155,7 +161,11 @@ func (m *Model) setShowTrayCmd(enabled bool) tea.Cmd {
 func (m *Model) reconcileCmd() tea.Cmd {
 	ctrl := m.ctrl
 	return func() tea.Msg {
-		return reconcileMsg{settings: ctrl.Settings(), snap: ctrl.Snapshot()}
+		return reconcileMsg{
+			settings:  ctrl.Settings(),
+			snap:      ctrl.Snapshot(),
+			autostart: system.AutostartEnabled(),
+		}
 	}
 }
 
@@ -178,8 +188,7 @@ func (m *Model) refreshPageCmd() tea.Cmd {
 }
 
 func (m *Model) testProxyCmd(name string) tea.Cmd {
-	m.busy = "测试延迟"
-	return func() tea.Msg {
+	return m.startBusy("测试延迟", func() tea.Msg {
 		delay, err := m.ctrl.TestProxy(name)
 		if err != nil {
 			return actionDoneMsg{label: "测试延迟", err: err}
@@ -188,12 +197,11 @@ func (m *Model) testProxyCmd(name string) tea.Cmd {
 			return actionDoneMsg{label: "测试延迟", err: fmt.Errorf("%s 延迟测试超时", name)}
 		}
 		return actionDoneMsg{label: "测试延迟", info: fmt.Sprintf("%s · %d ms", name, delay)}
-	}
+	})
 }
 
 func (m *Model) testGroupCmd(group string) tea.Cmd {
-	m.busy = "测试分组"
-	return func() tea.Msg {
+	return m.startBusy("测试分组", func() tea.Msg {
 		result, err := m.ctrl.TestGroup(group)
 		if err != nil {
 			return actionDoneMsg{label: "测试分组", err: err}
@@ -205,7 +213,7 @@ func (m *Model) testGroupCmd(group string) tea.Cmd {
 			}
 		}
 		return actionDoneMsg{label: "测试分组", info: fmt.Sprintf("%s · %d/%d 可用", group, ok, total)}
-	}
+	})
 }
 
 func (m *Model) selectProxyCmd(group, name string) tea.Cmd {
@@ -213,30 +221,27 @@ func (m *Model) selectProxyCmd(group, name string) tea.Cmd {
 }
 
 func (m *Model) addRemoteCmd(url string) tea.Cmd {
-	m.busy = "下载订阅"
-	return func() tea.Msg {
+	return m.startBusy("下载订阅", func() tea.Msg {
 		_, err := m.ctrl.AddRemoteProfile(url, "")
 		return actionDoneMsg{label: "下载订阅", err: err}
-	}
+	})
 }
 
 func (m *Model) addLocalCmd(path string) tea.Cmd {
-	m.busy = "导入配置"
-	return func() tea.Msg {
+	return m.startBusy("导入配置", func() tea.Msg {
 		_, err := m.ctrl.AddLocalProfile(path, "")
 		return actionDoneMsg{label: "导入配置", err: err}
-	}
+	})
 }
 
 func (m *Model) addManualCmd(name string) tea.Cmd {
-	m.busy = "创建配置"
-	return func() tea.Msg {
+	return m.startBusy("创建配置", func() tea.Msg {
 		p, err := m.ctrl.AddManualProfile(name, config.SampleProfile)
 		if err != nil {
 			return manualCreatedMsg{err: err}
 		}
 		return manualCreatedMsg{id: p.ID}
-	}
+	})
 }
 
 func (m *Model) updateProfileCmd(id string) tea.Cmd {
@@ -265,6 +270,10 @@ func (m *Model) renameProfileCmd(id, name string) tea.Cmd {
 	return m.run("重命名配置", func() error { return m.ctrl.RenameProfile(id, name) })
 }
 
+func (m *Model) moveProfileCmd(id string, delta int) tea.Cmd {
+	return m.run("调整配置顺序", func() error { return m.ctrl.MoveProfile(id, delta) })
+}
+
 func (m *Model) toggleProfileAutoCmd(id string, enabled bool) tea.Cmd {
 	return m.run("设置自动更新", func() error { return m.ctrl.SetProfileAutoUpdate(id, enabled) })
 }
@@ -282,36 +291,47 @@ func (m *Model) closeAllConnectionsCmd() tea.Cmd {
 }
 
 func (m *Model) exportLogsCmd() tea.Cmd {
-	m.busy = "导出日志"
-	return func() tea.Msg {
+	return m.startBusy("导出日志", func() tea.Msg {
 		path := filepath.Join(m.opts.Paths.Logs, "tui-"+time.Now().Format("20060102-150405")+".log")
 		if err := m.ctrl.ExportLogs(path); err != nil {
 			return actionDoneMsg{label: "导出日志", err: err}
 		}
 		return actionDoneMsg{label: "导出日志", info: "已导出到 " + path}
+	})
+}
+
+func (m *Model) copyEnvCmd() tea.Cmd {
+	port := m.settings.MixedPort
+	if port <= 0 {
+		port = 7900
+	}
+	env := fmt.Sprintf("export http_proxy=http://127.0.0.1:%d\nexport https_proxy=http://127.0.0.1:%d\nexport all_proxy=socks5://127.0.0.1:%d\nexport HTTP_PROXY=http://127.0.0.1:%d\nexport HTTPS_PROXY=http://127.0.0.1:%d\nexport ALL_PROXY=socks5://127.0.0.1:%d\nexport no_proxy=localhost,127.0.0.1,::1\nexport NO_PROXY=localhost,127.0.0.1,::1\n", port, port, port, port, port, port)
+	return func() tea.Msg {
+		if err := system.CopyToClipboard(env); err != nil {
+			return actionDoneMsg{label: "复制环境变量", err: err}
+		}
+		return actionDoneMsg{label: "复制环境变量", info: fmt.Sprintf("已复制代理环境变量（端口 %d）", port)}
 	}
 }
 
 func (m *Model) checkCoreUpdateCmd() tea.Cmd {
-	m.busy = "检查内核更新"
-	return func() tea.Msg {
+	return m.startBusy("检查内核更新", func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
 		rel, err := m.ctrl.CheckCoreUpdate(ctx)
 		return coreUpdateMsg{rel: rel, err: err}
-	}
+	})
 }
 
 func (m *Model) installCoreCmd(rel core.Release) tea.Cmd {
 	m.modal = &modal{kind: modalCoreProgress, title: "安装 mihomo", progress: controller.CoreProgress{Percent: 1, Message: "准备下载…"}}
 	m.resizeModal()
-	m.busy = "安装内核"
-	return func() tea.Msg {
+	return m.startBusy("安装内核", func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		path, err := m.ctrl.InstallCore(ctx, rel)
 		return coreInstallMsg{path: path, err: err}
-	}
+	})
 }
 
 func (m *Model) grantTUNCmd() tea.Cmd {
@@ -418,36 +438,16 @@ func (m *Model) editProfileCmd(id string) tea.Cmd {
 func (m *Model) finishEditor(msg execEditorMsg, err error) tea.Msg {
 	defer os.Remove(msg.path)
 	if err != nil {
-		return actionDoneMsg{label: "编辑配置", err: fmt.Errorf("编辑器退出异常：%w", err)}
+		return actionDoneMsg{label: "编辑配置", err: fmt.Errorf("编辑器退出异常：%w", err), restoreMouse: true}
 	}
 	content, readErr := os.ReadFile(msg.path)
 	if readErr != nil {
-		return actionDoneMsg{label: "编辑配置", err: readErr}
+		return actionDoneMsg{label: "编辑配置", err: readErr, restoreMouse: true}
 	}
 	if err := m.ctrl.SaveProfileContent(msg.id, string(content)); err != nil {
-		return actionDoneMsg{label: "编辑配置", err: err}
+		return actionDoneMsg{label: "编辑配置", err: err, restoreMouse: true}
 	}
-	return actionDoneMsg{label: "编辑配置"}
-}
-
-func (m *Model) loadProfilePreviewCmd() tea.Cmd {
-	p, ok := m.currentProfile()
-	if !ok {
-		return nil
-	}
-	id := p.ID
-	return func() tea.Msg {
-		text, err := m.ctrl.ProfileContent(id)
-		if err != nil {
-			return profilePreviewMsg{id: id, err: err}
-		}
-		lines := strings.Split(text, "\n")
-		if len(lines) > 18 {
-			lines = lines[:18]
-			lines = append(lines, "…")
-		}
-		return profilePreviewMsg{id: id, lines: lines}
-	}
+	return actionDoneMsg{label: "编辑配置", restoreMouse: true}
 }
 
 func (m *Model) shutdownAllCmd() tea.Cmd {

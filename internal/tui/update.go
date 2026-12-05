@@ -10,7 +10,6 @@ import (
 	"github.com/cx/kitten-meta/internal/controller"
 	"github.com/cx/kitten-meta/internal/core"
 	"github.com/cx/kitten-meta/internal/mihomo"
-	"github.com/cx/kitten-meta/internal/system"
 )
 
 // Update implements tea.Model.
@@ -30,7 +29,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tickMsg:
 		m.tick++
-		m.spinner++
 		if m.snap.State == controller.StateRunning && !m.snap.StartedAt.IsZero() {
 			m.snap.Uptime = time.Since(m.snap.StartedAt)
 		}
@@ -41,35 +39,36 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.page == PageLogs && m.logFollow {
 			m.logScroll = len(m.filteredLogs())
 		}
-		cmds := []tea.Cmd{tickCmd()}
-		if m.page == PageRules && m.tick%12 == 0 && m.snap.State == controller.StateRunning {
+		cmds := []tea.Cmd{m.nextTickCmd()}
+		now := time.Now()
+		if m.page == PageRules && m.snap.State == controller.StateRunning && now.Sub(m.lastRulesRefresh) >= 15*time.Second {
+			m.lastRulesRefresh = now
 			cmds = append(cmds, m.refreshPageCmd())
 		}
 		// Low-frequency authoritative resync: protects the UI from a dropped
 		// event frame and picks up changes made by the tray or another client.
-		if m.tick%15 == 0 && m.ctrl != nil {
+		if m.ctrl != nil && now.Sub(m.lastReconcile) >= 30*time.Second {
+			m.lastReconcile = now
 			cmds = append(cmds, m.reconcileCmd())
 		}
 		return m, tea.Batch(cmds...)
+	case spinnerTickMsg:
+		if m.busy == "" {
+			m.spinnerActive = false
+			return m, nil
+		}
+		m.spinner++
+		return m, spinnerTickCmd()
 	case eventMsg:
 		cmd := m.handleEvent(controller.Event(msg))
 		return m, tea.Batch(cmd, waitEvent(m.ctrl.Events()))
 	case profilesMsg:
 		m.profiles = []controller.ProfileSummary(msg)
-		m.profileIdx = clamp(m.profileIdx, 0, max(0, len(m.profiles)-1))
-		return m, m.loadProfilePreviewCmd()
-	case profilePreviewMsg:
-		if p, ok := m.currentProfile(); ok && p.ID == msg.id {
-			m.profilePreviewID = msg.id
-			if msg.err != nil {
-				m.profilePreview = []string{"读取预览失败：" + msg.err.Error()}
-			} else {
-				m.profilePreview = msg.lines
-			}
-		}
+		m.syncProfileSelection()
 		return m, nil
 	case actionDoneMsg:
 		m.busy = ""
+		m.spinnerActive = false
 		// Most commands change something that is already visible (a switch,
 		// the current profile, the node highlight, …). Only report errors and
 		// results that would otherwise be invisible, instead of a toast for
@@ -79,14 +78,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if msg.info != "" {
 			m.setToast("info", msg.info)
 		}
+		if msg.restoreMouse {
+			// Bubble Tea v1.3.10 disables mouse tracking in ReleaseTerminal but does not re-enable it in RestoreTerminal.
+			return m, tea.Batch(tea.EnableMouseCellMotion, m.reconcileCmd())
+		}
 		return m, m.reconcileCmd()
 	case reconcileMsg:
 		m.settings = msg.settings
 		m.snap = msg.snap
+		m.autostart = msg.autostart
 		m.compact = msg.settings.Compact || m.width < 78
 		return m, nil
 	case coreUpdateMsg:
 		m.busy = ""
+		m.spinnerActive = false
 		if msg.err != nil {
 			m.setToast("error", msg.err.Error())
 			return m, nil
@@ -100,6 +105,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case coreInstallMsg:
 		m.busy = ""
+		m.spinnerActive = false
 		m.modal = nil
 		m.coreProgress = nil
 		if msg.err != nil {
@@ -111,6 +117,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case manualCreatedMsg:
 		m.busy = ""
+		m.spinnerActive = false
 		if msg.err != nil {
 			m.setToast("error", msg.err.Error())
 			return m, nil
@@ -138,6 +145,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case ToastMsg:
 		m.setToast(msg.Level, msg.Text)
 		return m, nil
+	case tea.ResumeMsg:
+		return m, tea.EnableMouseCellMotion
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 	case tea.KeyMsg:
@@ -198,8 +207,7 @@ func (m *Model) handleEvent(ev controller.Event) tea.Cmd {
 	case controller.EventProfiles:
 		if list, ok := ev.Data.([]controller.ProfileSummary); ok {
 			m.profiles = list
-			m.profileIdx = clamp(m.profileIdx, 0, max(0, len(m.profiles)-1))
-			return m.loadProfilePreviewCmd()
+			m.syncProfileSelection()
 		}
 	case controller.EventSettings:
 		if settings, ok := ev.Data.(config.Settings); ok {
@@ -247,7 +255,7 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if zone, ok := m.zoneAt(msg.X, msg.Y); ok {
 				return m, zone.action()
 			}
-			if m.modal.kind == modalHelp {
+			if m.modal.kind == modalHelp || m.modal.kind == modalMode {
 				m.modal = nil
 			}
 		}
@@ -437,10 +445,12 @@ func (m *Model) handleOverviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "l":
 		return m, m.setLANCmd(!m.snap.AllowLAN)
 	case "a":
-		return m, m.setAutostartCmd(!system.AutostartEnabled())
+		return m, m.setAutostartCmd(!m.autostart)
+	case "c":
+		return m, m.copyEnvCmd()
 	case "i":
 		return m, m.checkCoreUpdateCmd()
-	case "g":
+	case "g", "y":
 		return m, m.grantTUNCmd()
 	case "enter":
 		if m.snap.State != controller.StateRunning {
@@ -450,25 +460,36 @@ func (m *Model) handleOverviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) moveProxyGroup(delta int) {
+func (m *Model) selectProxyGroup(idx int) {
 	groups := m.proxies.Groups
 	if len(groups) == 0 {
 		return
 	}
-	m.proxyGroupIdx = clamp(m.proxyGroupIdx+delta, 0, len(groups)-1)
+	m.proxyGroupIdx = clamp(idx, 0, len(groups)-1)
 	m.proxyGroupName = groups[m.proxyGroupIdx]
 	m.proxyNodeIdx = 0
 	m.proxyNodeName = ""
 	m.proxyNodeScroll = 0
+	m.selectActiveNodeInGroup()
+}
+
+func (m *Model) moveProxyGroup(delta int) {
+	m.selectProxyGroup(m.proxyGroupIdx + delta)
+}
+
+func (m *Model) selectProxyNode(idx int) {
+	nodes := m.visibleNodes()
+	if len(nodes) == 0 {
+		m.proxyNodeIdx = 0
+		m.proxyNodeName = ""
+		return
+	}
+	m.proxyNodeIdx = clamp(idx, 0, len(nodes)-1)
+	m.proxyNodeName = nodes[m.proxyNodeIdx].Name
 }
 
 func (m *Model) moveProxyNode(delta int) {
-	nodes := m.visibleNodes()
-	if len(nodes) == 0 {
-		return
-	}
-	m.proxyNodeIdx = clamp(m.proxyNodeIdx+delta, 0, len(nodes)-1)
-	m.proxyNodeName = nodes[m.proxyNodeIdx].Name
+	m.selectProxyNode(m.proxyNodeIdx + delta)
 }
 
 func (m *Model) handleProxiesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -486,13 +507,9 @@ func (m *Model) handleProxiesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.moveProxyNode(1)
 		}
 	case "left", "h":
-		m.moveProxyGroup(-1)
 		m.proxyFocus = 0
 	case "right", "l":
-		m.moveProxyGroup(1)
-		m.proxyFocus = 0
-	case "tab":
-		m.proxyFocus = 1 - m.proxyFocus
+		m.proxyFocus = 1
 	case "enter":
 		node, ok := m.selectedNode()
 		group := m.currentGroupName()
@@ -511,33 +528,84 @@ func (m *Model) handleProxiesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if group := m.currentGroupName(); group != "" {
 			return m, m.testGroupCmd(group)
 		}
+	case "o":
+		m.proxySort = (m.proxySort + 1) % 3
+		m.proxyNodeIdx = 0
+		m.proxyNodeName = ""
+		m.proxyNodeScroll = 0
+		label := []string{"默认顺序", "按延迟排序（最快优先）", "按名称排序"}[m.proxySort]
+		m.setToast("info", label)
 	case "pgup":
 		m.moveProxyNode(-8)
 	case "pgdown":
 		m.moveProxyNode(8)
 	case "g":
-		m.proxyNodeIdx = 0
+		m.selectProxyNode(0)
 	case "G":
-		m.proxyNodeIdx = max(0, len(m.visibleNodes())-1)
+		m.selectProxyNode(len(m.visibleNodes()) - 1)
 	}
 	return m, nil
 }
 
-func (m *Model) handleProfilesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) selectProfileIdx(idx int) {
 	list := m.filteredProfiles()
+	if len(list) == 0 {
+		m.profileIdx = 0
+		m.profileSelectedID = ""
+		return
+	}
+	m.profileIdx = clamp(idx, 0, len(list)-1)
+	m.profileSelectedID = list[m.profileIdx].ID
+}
+
+func (m *Model) openDeleteProfileModal(p controller.ProfileSummary) {
+	id := p.ID
+	m.modal = newConfirm("删除配置", "确认删除「"+p.Name+"」？此操作不可撤销。", func() tea.Cmd {
+		return m.deleteProfileCmd(id)
+	})
+	m.resizeModal()
+}
+
+func (m *Model) openRenameProfileModal(p controller.ProfileSummary) {
+	id := p.ID
+	m.modal = newPrompt("重命名配置", "输入新的显示名称。", p.Name, func(value string) tea.Cmd {
+		if value == "" {
+			m.setToast("error", "名称不能为空")
+			return nil
+		}
+		return m.renameProfileCmd(id, value)
+	})
+	m.resizeModal()
+}
+
+func (m *Model) triggerUpdateProfile(p controller.ProfileSummary) tea.Cmd {
+	if p.Kind != config.KindRemote {
+		m.setToast("info", "本地配置无需从网络更新")
+		return nil
+	}
+	return m.updateProfileCmd(p.ID)
+}
+
+func (m *Model) handleProfilesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
-		m.profileIdx = clamp(m.profileIdx-1, 0, max(0, len(list)-1))
-		return m, m.loadProfilePreviewCmd()
+		m.selectProfileIdx(m.profileIdx - 1)
 	case "down", "j":
-		m.profileIdx = clamp(m.profileIdx+1, 0, max(0, len(list)-1))
-		return m, m.loadProfilePreviewCmd()
+		m.selectProfileIdx(m.profileIdx + 1)
 	case "pgup":
-		m.profileIdx = clamp(m.profileIdx-8, 0, max(0, len(list)-1))
-		return m, m.loadProfilePreviewCmd()
+		m.selectProfileIdx(m.profileIdx - 8)
 	case "pgdown":
-		m.profileIdx = clamp(m.profileIdx+8, 0, max(0, len(list)-1))
-		return m, m.loadProfilePreviewCmd()
+		m.selectProfileIdx(m.profileIdx + 8)
+	case "[":
+		if p, ok := m.currentProfile(); ok {
+			m.profileSelectedID = p.ID
+			return m, m.moveProfileCmd(p.ID, -1)
+		}
+	case "]":
+		if p, ok := m.currentProfile(); ok {
+			m.profileSelectedID = p.ID
+			return m, m.moveProfileCmd(p.ID, 1)
+		}
 	case "n":
 		m.modal = newAddProfileModal()
 		m.resizeModal()
@@ -547,11 +615,7 @@ func (m *Model) handleProfilesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "u":
 		if p, ok := m.currentProfile(); ok {
-			if p.Kind != config.KindRemote {
-				m.setToast("info", "本地配置无需从网络更新")
-				return m, nil
-			}
-			return m, m.updateProfileCmd(p.ID)
+			return m, m.triggerUpdateProfile(p)
 		}
 	case "U":
 		return m, m.updateAllProfilesCmd()
@@ -561,23 +625,11 @@ func (m *Model) handleProfilesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "d":
 		if p, ok := m.currentProfile(); ok {
-			id := p.ID
-			m.modal = newConfirm("删除配置", "确认删除「"+p.Name+"」？此操作不可撤销。", func() tea.Cmd {
-				return m.deleteProfileCmd(id)
-			})
-			m.resizeModal()
+			m.openDeleteProfileModal(p)
 		}
 	case "R":
 		if p, ok := m.currentProfile(); ok {
-			id := p.ID
-			m.modal = newPrompt("重命名配置", "输入新的显示名称。", p.Name, func(value string) tea.Cmd {
-				if value == "" {
-					m.setToast("error", "名称不能为空")
-					return nil
-				}
-				return m.renameProfileCmd(id, value)
-			})
-			m.resizeModal()
+			m.openRenameProfileModal(p)
 		}
 	case "a":
 		if p, ok := m.currentProfile(); ok {
@@ -636,7 +688,7 @@ func (m *Model) handleConnectionsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.resizeModal()
 	case "o":
 		m.connSort = (m.connSort + 1) % 3
-		label := []string{"按主机排序", "按流量排序", "按开始时间排序"}[m.connSort]
+		label := []string{"按主机排序", "按流量排序", "最新连接优先"}[m.connSort]
 		m.setToast("info", label)
 	case "r":
 		return m, m.refreshPageCmd()
@@ -829,6 +881,8 @@ func (m *Model) executeCommand(line string) tea.Cmd {
 		if node, ok := m.selectedNode(); ok {
 			return m.testProxyCmd(node.Name)
 		}
+	case "copy-env":
+		return m.copyEnvCmd()
 	default:
 		m.setToast("error", "未知命令："+line)
 	}

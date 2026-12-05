@@ -19,6 +19,18 @@ func (m *Model) addPageZone(x, y, w, h int, action func() tea.Cmd) {
 	m.addZone(m.zoneBaseX+x, m.zoneBaseY+y, w, h, action)
 }
 
+func (m *Model) addModePillZones(baseX, baseY int, pills []modePill) {
+	for _, pill := range pills {
+		targetMode := pill.mode
+		m.addPageZone(baseX+pill.xOff, baseY, pill.w, 1, func() tea.Cmd {
+			if m.snap.Mode == targetMode {
+				return nil
+			}
+			return m.setModeCmd(targetMode)
+		})
+	}
+}
+
 func (m *Model) zoneAt(x, y int) (mouseZone, bool) {
 	for i := len(m.mouseZones) - 1; i >= 0; i-- {
 		z := m.mouseZones[i]

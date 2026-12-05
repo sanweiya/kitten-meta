@@ -13,6 +13,7 @@ import (
 	"github.com/cx/kitten-meta/internal/core"
 	"github.com/cx/kitten-meta/internal/mihomo"
 	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/cx/kitten-meta/internal/system"
 	"github.com/cx/kitten-meta/internal/version"
 )
 
@@ -93,12 +94,12 @@ type Model struct {
 	proxyGroupName   string
 	proxyNodeName    string
 	proxyFocus       int
+	proxySort        int
 
 	// Profiles.
-	profileIdx       int
-	profileScroll    int
-	profilePreview   []string
-	profilePreviewID string
+	profileIdx        int
+	profileScroll     int
+	profileSelectedID string
 
 	// Connections.
 	connIdx    int
@@ -135,8 +136,12 @@ type Model struct {
 	coreProgress   *controller.CoreProgress
 	pendingRestart bool
 
-	tick    int
-	spinner int
+	tick             int
+	spinner          int
+	spinnerActive    bool
+	autostart        bool
+	lastReconcile    time.Time
+	lastRulesRefresh time.Time
 
 	mouseZones []mouseZone
 	zoneBaseX  int
@@ -161,8 +166,10 @@ func New(opts Options) *Model {
 		connections: opts.Controller.Connections(),
 		rules:       opts.Controller.Rules(),
 		proxies:     opts.Controller.Proxies(),
-		proxyFocus:  1,
-		profiles:    opts.Controller.Profiles(),
+		proxyFocus:    1,
+		profiles:      opts.Controller.Profiles(),
+		autostart:     system.AutostartEnabled(),
+		lastReconcile: time.Now(),
 	}
 	m.page = pageFromID(opts.InitialPage)
 	if m.page == PageOverview && opts.InitialPage == "" {
@@ -259,10 +266,7 @@ func (m *Model) enterPageCmd() tea.Cmd {
 			return nil
 		}
 	case PageProfiles:
-		return tea.Batch(
-			func() tea.Msg { return profilesMsg(ctrl.Profiles()) },
-			m.loadProfilePreviewCmd(),
-		)
+		return func() tea.Msg { return profilesMsg(ctrl.Profiles()) }
 	}
 	return nil
 }
@@ -271,14 +275,25 @@ func (m *Model) enterPageCmd() tea.Cmd {
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
 		tea.SetWindowTitle("Kitten Meta"),
-		tickCmd(),
+		m.nextTickCmd(),
 		waitEvent(m.ctrl.Events()),
-		m.loadProfilePreviewCmd(),
 	)
 }
 
-func tickCmd() tea.Cmd {
-	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
+func (m *Model) nextTickCmd() tea.Cmd {
+	interval := 15 * time.Second
+	activePage := m.page == PageOverview || m.page == PageConnections
+	if !m.toast.Until.IsZero() ||
+		m.snap.State == controller.StateStarting ||
+		m.snap.State == controller.StateStopping ||
+		(m.snap.State == controller.StateRunning && activePage) {
+		interval = time.Second
+	}
+	return tea.Tick(interval, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func spinnerTickCmd() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(t time.Time) tea.Msg { return spinnerTickMsg(t) })
 }
 
 func waitEvent(ch <-chan controller.Event) tea.Cmd {
@@ -310,20 +325,51 @@ func (m *Model) syncProxySelection() {
 		}
 	}
 	m.proxyGroupIdx = clamp(m.proxyGroupIdx, 0, len(groups)-1)
+	m.proxyGroupName = groups[m.proxyGroupIdx]
 	nodes := m.visibleNodes()
 	if len(nodes) == 0 {
 		m.proxyNodeIdx = 0
+		m.proxyNodeName = ""
 		return
 	}
-	if m.proxyNodeName != "" {
+	if m.proxyNodeName == "" {
+		m.selectActiveNodeInGroup()
+		return
+	}
+	matched := false
+	for i, n := range nodes {
+		if n.Name == m.proxyNodeName {
+			m.proxyNodeIdx = i
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		m.selectActiveNodeInGroup()
+		return
+	}
+	m.proxyNodeIdx = clamp(m.proxyNodeIdx, 0, len(nodes)-1)
+	m.proxyNodeName = nodes[m.proxyNodeIdx].Name
+}
+
+func (m *Model) selectActiveNodeInGroup() {
+	nodes := m.visibleNodes()
+	if len(nodes) == 0 {
+		m.proxyNodeIdx = 0
+		m.proxyNodeName = ""
+		return
+	}
+	if p, ok := m.proxies.Nodes[m.currentGroupName()]; ok && p.Now != "" {
 		for i, n := range nodes {
-			if n.Name == m.proxyNodeName {
+			if n.Name == p.Now {
 				m.proxyNodeIdx = i
-				break
+				m.proxyNodeName = n.Name
+				return
 			}
 		}
 	}
-	m.proxyNodeIdx = clamp(m.proxyNodeIdx, 0, len(nodes)-1)
+	m.proxyNodeIdx = 0
+	m.proxyNodeName = nodes[0].Name
 }
 
 func (m *Model) currentGroupName() string {
@@ -372,7 +418,34 @@ func (m *Model) visibleNodes() []mihomo.Proxy {
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	}
+	switch m.proxySort {
+	case 1:
+		sort.SliceStable(out, func(i, j int) bool {
+			di, dj := m.effectiveDelay(out[i]), m.effectiveDelay(out[j])
+			if di > 0 && dj > 0 {
+				return di < dj
+			}
+			if di > 0 {
+				return true
+			}
+			if dj > 0 {
+				return false
+			}
+			return out[i].Name < out[j].Name
+		})
+	case 2:
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	}
 	return out
+}
+
+func (m *Model) effectiveDelay(p mihomo.Proxy) int {
+	if p.IsGroup() && p.Now != "" {
+		if target, ok := m.proxies.Nodes[p.Now]; ok {
+			return target.Delay()
+		}
+	}
+	return p.Delay()
 }
 
 func (m *Model) selectedNode() (mihomo.Proxy, bool) {
@@ -386,12 +459,28 @@ func (m *Model) selectedNode() (mihomo.Proxy, bool) {
 
 func (m *Model) syncProfileSelection() {
 	list := m.filteredProfiles()
+	if len(list) == 0 {
+		m.profileIdx = 0
+		m.profileSelectedID = ""
+		return
+	}
+	if m.profileSelectedID != "" {
+		for i, p := range list {
+			if p.ID == m.profileSelectedID {
+				m.profileIdx = i
+				return
+			}
+		}
+	}
 	for i, p := range list {
 		if p.Current {
 			m.profileIdx = i
+			m.profileSelectedID = p.ID
 			return
 		}
 	}
+	m.profileIdx = clamp(m.profileIdx, 0, len(list)-1)
+	m.profileSelectedID = list[m.profileIdx].ID
 }
 
 func (m *Model) filteredProfiles() []controller.ProfileSummary {
@@ -454,7 +543,7 @@ func (m *Model) filteredConnections() []mihomo.Connection {
 	case 1:
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Download+out[i].Upload > out[j].Download+out[j].Upload })
 	case 2:
-		sort.SliceStable(out, func(i, j int) bool { return out[i].Start < out[j].Start })
+		sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt().After(out[j].StartedAt()) })
 	default:
 		sort.SliceStable(out, func(i, j int) bool { return out[i].HostLabel() < out[j].HostLabel() })
 	}
@@ -509,15 +598,15 @@ func (m *Model) helpLines() []string {
 		"",
 		"概览",
 		"  s 系统代理    t TUN 模式      l 允许局域网     a 开机启动",
-		"  i 下载内核    g 授予 TUN 权限",
+		"  c 复制环境变量  i 下载内核    g 授予 TUN 权限",
 		"",
 		"代理",
-		"  ↑/↓ 选择组或节点  Tab 切换列  Enter 使用节点",
-		"  t 测节点延迟      T 测整个组    r 刷新",
+		"  ↑/↓ 选择组或节点  ←/→ 切换列    Enter 使用节点",
+		"  t 测节点延迟      T 测整个组    o 切换排序     r 刷新",
 		"",
 		"订阅",
 		"  n 新增  Enter 使用  u 更新  U 全部更新  e 编辑  d 删除",
-		"  R 重命名  a 自动更新开关  x 导出",
+		"  R 重命名  [/] 上移/下移  a 自动更新开关  x 导出",
 		"",
 		"连接 / 规则",
 		"  ↑/↓ 选择  x 关闭连接  X 全部断开  o 切换排序  r 刷新",
@@ -532,7 +621,8 @@ func (m *Model) helpLines() []string {
 		"",
 		"鼠标",
 		"  点击侧栏/顶部标签切页；列表点击选中，订阅/节点/设置再次点击执行",
-		"  点击概览快捷开关；滚轮滚动列表；点击弹窗选项",
+		"  点击顶部模式标签或 [规则]/[全局]/[直连] 切换模式；点击概览开关",
+		"  滚轮滚动列表；点击弹窗选项",
 		"",
 		"提示：终端里按住 Shift 可选择文本；鼠标点击由终端鼠标上报支持。",
 	}

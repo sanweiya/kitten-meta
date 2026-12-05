@@ -9,12 +9,14 @@ import (
 
 var blocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
 
-func sparklineRow(values []int64, width int) string {
+func sparklineRow(values []int64, width int, fg lipgloss.Color) string {
 	if width <= 0 {
 		return ""
 	}
+	baseStyle := lipgloss.NewStyle().Foreground(cBorder)
+	barStyle := lipgloss.NewStyle().Foreground(fg)
 	if len(values) == 0 {
-		return mutedStyle.Render(strings.Repeat("▁", width))
+		return baseStyle.Render(strings.Repeat("·", width))
 	}
 	if len(values) > width {
 		values = values[len(values)-width:]
@@ -26,16 +28,12 @@ func sparklineRow(values []int64, width int) string {
 		}
 	}
 	if maxV <= 0 {
-		// All samples are zero. Rendering a full row of ▁ looks like a
-		// horizontal border; leave the plot empty instead.
-		return strings.Repeat(" ", width)
+		return baseStyle.Render(strings.Repeat("·", width))
 	}
+	pad := width - len(values)
 	var b strings.Builder
-	for i := 0; i < width-len(values); i++ {
-		b.WriteRune(' ')
-	}
 	for _, v := range values {
-		if maxV <= 0 {
+		if v <= 0 {
 			b.WriteRune('▁')
 			continue
 		}
@@ -48,11 +46,14 @@ func sparklineRow(values []int64, width int) string {
 		}
 		b.WriteRune(blocks[idx])
 	}
-	return b.String()
+	if pad > 0 {
+		return baseStyle.Render(strings.Repeat("·", pad)) + barStyle.Render(b.String())
+	}
+	return barStyle.Render(b.String())
 }
 
 func renderTrafficChart(samples []controller.Sample, w, h int) []string {
-	if w < 20 || h < 3 {
+	if w < 20 || h < 2 {
 		return nil
 	}
 	down := make([]int64, 0, len(samples))
@@ -61,7 +62,7 @@ func renderTrafficChart(samples []controller.Sample, w, h int) []string {
 		down = append(down, s.Down)
 		up = append(up, s.Up)
 	}
-	graphW := w - 4
+	graphW := w - 3
 	var maxDown, maxUp int64
 	for _, v := range down {
 		if v > maxDown {
@@ -74,10 +75,9 @@ func renderTrafficChart(samples []controller.Sample, w, h int) []string {
 		}
 	}
 	lines := []string{
-		alignRow(mintStyle.Render("↓ 下载")+"   "+blueStyle.Render("↑ 上传"), mutedStyle.Render("最近 60 秒"), w),
-		mintStyle.Render("↓ ") + mintStyle.Render(sparklineRow(down, graphW)),
-		blueStyle.Render("↑ ") + blueStyle.Render(sparklineRow(up, graphW)),
-		dimStyle.Render("峰值 ↓ " + humanSpeed(maxDown) + "  ↑ " + humanSpeed(maxUp)),
+		alignRow(mintStyle.Render("↓ 下载")+"  "+blueStyle.Render("↑ 上传"), dimStyle.Render("峰值 ↓ "+humanSpeed(maxDown)+"  ↑ "+humanSpeed(maxUp)), w),
+		mintStyle.Render("↓ ") + sparklineRow(down, graphW, cMint),
+		blueStyle.Render("↑ ") + sparklineRow(up, graphW, cBlue),
 	}
 	if len(lines) > h {
 		lines = lines[:h]
