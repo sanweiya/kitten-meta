@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/atomicfile"
-	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/atomicfile"
+	"github.com/sanweiya/kitten-meta/internal/paths"
 )
 
 // ProxyBackend is the desktop mechanism used for the system proxy.

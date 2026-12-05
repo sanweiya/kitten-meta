@@ -78,7 +78,7 @@
 
 ### 9. 仓库地址标识与预留未调用符号
 
-- **仓库标识差异**：[go.mod](../go.mod) 与 [AGENTS.md](../AGENTS.md) 使用模块路径 `github.com/cx/kitten-meta`，而 [README.md](../README.md) 的 `git clone` 示例为 `https://github.com/sanweiya/kitten-meta.git`，对外发布前需确认权威仓库地址。
+- **仓库标识差异**：[go.mod](../go.mod) 与 [AGENTS.md](../AGENTS.md) 使用模块路径 `github.com/sanweiya/kitten-meta`，而 [README.md](../README.md) 的 `git clone` 示例为 `https://github.com/sanweiya/kitten-meta.git`，对外发布前需确认权威仓库地址。
 - **保留未调用/仅预留符号**：
   - `Paths.Cache`、`Paths.Geo`、`Paths.AppLog`（目录会在 `Paths.Ensure` 中创建，但当前主流程无读写）；
   - `system.OpenURI`（除 `OpenPath` 供 `core.Manager.OpenDataDir` 复用外无直接调用）、`system.SessionType`；

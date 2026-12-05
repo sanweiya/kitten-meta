@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
-	"github.com/cx/kitten-meta/internal/controller"
+	"github.com/sanweiya/kitten-meta/internal/controller"
 )
 
 var blocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}

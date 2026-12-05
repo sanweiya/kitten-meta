@@ -7,9 +7,9 @@ import (
 	"os"
 	"runtime/debug"
 
-	"github.com/cx/kitten-meta/internal/paths"
-	"github.com/cx/kitten-meta/internal/tray"
-	"github.com/cx/kitten-meta/internal/version"
+	"github.com/sanweiya/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/tray"
+	"github.com/sanweiya/kitten-meta/internal/version"
 )
 
 func main() {

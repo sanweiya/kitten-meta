@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/sanweiya/kitten-meta/internal/mihomo"
 )
 
 func (m *Model) renderRules(w, h int) []string {

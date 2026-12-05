@@ -7,9 +7,9 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/ipc"
-	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/paths"
 )
 
 func TestDesktopShouldOpenTUI(t *testing.T) {

@@ -16,8 +16,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/ipc"
-	"github.com/cx/kitten-meta/internal/system"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/system"
 )
 
 // notify is replaceable in tests so notification policy can be verified

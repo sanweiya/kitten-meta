@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/controller"
-	"github.com/cx/kitten-meta/internal/ipc"
-	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/controller"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/paths"
 )
 
 func TestAcquireDaemonLockExclusive(t *testing.T) {

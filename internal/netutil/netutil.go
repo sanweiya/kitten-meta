@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/version"
+	"github.com/sanweiya/kitten-meta/internal/version"
 )
 
 // Response is a fully buffered HTTP response.

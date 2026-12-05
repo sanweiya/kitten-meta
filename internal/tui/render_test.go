@@ -10,9 +10,9 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/controller"
-	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/controller"
+	"github.com/sanweiya/kitten-meta/internal/mihomo"
 )
 
 func testModel() *Model {

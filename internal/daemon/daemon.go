@@ -20,13 +20,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/controller"
-	"github.com/cx/kitten-meta/internal/core"
-	"github.com/cx/kitten-meta/internal/ipc"
-	"github.com/cx/kitten-meta/internal/paths"
-	"github.com/cx/kitten-meta/internal/system"
-	"github.com/cx/kitten-meta/internal/version"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/controller"
+	"github.com/sanweiya/kitten-meta/internal/core"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/system"
+	"github.com/sanweiya/kitten-meta/internal/version"
 )
 
 // Options configures the daemon.

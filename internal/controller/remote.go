@@ -7,10 +7,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/core"
-	"github.com/cx/kitten-meta/internal/ipc"
-	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/core"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/mihomo"
 )
 
 // Remote is a TUI-side proxy for the long-lived daemon. It implements the same

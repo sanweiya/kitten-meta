@@ -7,8 +7,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/controller"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/controller"
 )
 
 func (m *Model) renderProfiles(w, h int) []string {

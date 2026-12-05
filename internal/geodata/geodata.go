@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cx/kitten-meta/internal/atomicfile"
-	"github.com/cx/kitten-meta/internal/netutil"
+	"github.com/sanweiya/kitten-meta/internal/atomicfile"
+	"github.com/sanweiya/kitten-meta/internal/netutil"
 )
 
 const (

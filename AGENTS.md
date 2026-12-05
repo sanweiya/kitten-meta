@@ -1,6 +1,6 @@
 # AGENTS.md
 
-- **项目**：`github.com/cx/kitten-meta`（Go `1.26.0`，纯 Go，`CGO_ENABLED=0`），三进程分离（`kitten-meta` TUI / `kitten-meta-daemon` / `kitten-meta-tray`）通过 Unix Socket 通信。
+- **项目**：`github.com/sanweiya/kitten-meta`（Go `1.26.0`，纯 Go，`CGO_ENABLED=0`），三进程分离（`kitten-meta` TUI / `kitten-meta-daemon` / `kitten-meta-tray`）通过 Unix Socket 通信。
 - **常用命令**：`make build`、`go test -count=1 ./...`、`go vet ./...`、`make install-user`（同步本地安装验证时使用）。
 
 ## 核心规则

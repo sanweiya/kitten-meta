@@ -6,7 +6,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/sanweiya/kitten-meta/internal/mihomo"
 )
 
 func (m *Model) renderConnections(w, h int) []string {

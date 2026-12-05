@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/atomicfile"
-	"github.com/cx/kitten-meta/internal/netutil"
+	"github.com/sanweiya/kitten-meta/internal/atomicfile"
+	"github.com/sanweiya/kitten-meta/internal/netutil"
 	"gopkg.in/yaml.v3"
 )
 

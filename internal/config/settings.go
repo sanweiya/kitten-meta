@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/atomicfile"
+	"github.com/sanweiya/kitten-meta/internal/atomicfile"
 )
 
 const DefaultTestURL = "https://www.gstatic.com/generate_204"

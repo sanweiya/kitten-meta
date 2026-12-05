@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
 	"github.com/godbus/dbus/v5"
 )
 

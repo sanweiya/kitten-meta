@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/paths"
 )
 
 func TestParseVersion(t *testing.T) {

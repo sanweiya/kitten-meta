@@ -15,13 +15,13 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/controller"
-	"github.com/cx/kitten-meta/internal/ipc"
-	"github.com/cx/kitten-meta/internal/paths"
-	"github.com/cx/kitten-meta/internal/system"
-	"github.com/cx/kitten-meta/internal/tui"
-	"github.com/cx/kitten-meta/internal/version"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/controller"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/system"
+	"github.com/sanweiya/kitten-meta/internal/tui"
+	"github.com/sanweiya/kitten-meta/internal/version"
 )
 
 // Options are command-line options.

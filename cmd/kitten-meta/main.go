@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/cx/kitten-meta/internal/app"
-	"github.com/cx/kitten-meta/internal/version"
+	"github.com/sanweiya/kitten-meta/internal/app"
+	"github.com/sanweiya/kitten-meta/internal/version"
 )
 
 func main() {

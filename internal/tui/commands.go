@@ -10,10 +10,10 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/controller"
-	"github.com/cx/kitten-meta/internal/core"
-	"github.com/cx/kitten-meta/internal/system"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/controller"
+	"github.com/sanweiya/kitten-meta/internal/core"
+	"github.com/sanweiya/kitten-meta/internal/system"
 )
 
 type tickMsg time.Time

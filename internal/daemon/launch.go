@@ -4,7 +4,7 @@ import (
 	"os"
 	"os/exec"
 
-	"github.com/cx/kitten-meta/internal/system"
+	"github.com/sanweiya/kitten-meta/internal/system"
 )
 
 func findDaemonBinary() string {

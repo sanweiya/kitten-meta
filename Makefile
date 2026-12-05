@@ -3,9 +3,9 @@ VERSION ?= 0.2.0
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_TIME ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w \
-	-X github.com/cx/kitten-meta/internal/version.Version=$(VERSION) \
-	-X github.com/cx/kitten-meta/internal/version.Commit=$(COMMIT) \
-	-X github.com/cx/kitten-meta/internal/version.BuildTime=$(BUILD_TIME)
+	-X github.com/sanweiya/kitten-meta/internal/version.Version=$(VERSION) \
+	-X github.com/sanweiya/kitten-meta/internal/version.Commit=$(COMMIT) \
+	-X github.com/sanweiya/kitten-meta/internal/version.BuildTime=$(BUILD_TIME)
 PREFIX ?= $(HOME)/.local
 DESKTOP_DIR ?= $(shell xdg-user-dir DESKTOP 2>/dev/null || echo $(HOME)/Desktop)
 

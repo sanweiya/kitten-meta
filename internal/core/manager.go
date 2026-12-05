@@ -21,13 +21,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/geodata"
-	"github.com/cx/kitten-meta/internal/mihomo"
-	"github.com/cx/kitten-meta/internal/netutil"
-	"github.com/cx/kitten-meta/internal/paths"
-	"github.com/cx/kitten-meta/internal/system"
-	"github.com/cx/kitten-meta/internal/version"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/geodata"
+	"github.com/sanweiya/kitten-meta/internal/mihomo"
+	"github.com/sanweiya/kitten-meta/internal/netutil"
+	"github.com/sanweiya/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/system"
+	"github.com/sanweiya/kitten-meta/internal/version"
 )
 
 // Error is a user-facing core problem.

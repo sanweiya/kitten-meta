@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/mihomo"
 )
 
 func (c *Controller) loop(ctx context.Context) {

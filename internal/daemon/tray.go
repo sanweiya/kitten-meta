@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/paths"
 )
 
 const (

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cx/kitten-meta/internal/config"
-	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/sanweiya/kitten-meta/internal/config"
+	"github.com/sanweiya/kitten-meta/internal/mihomo"
 )
 
 // State is the core lifecycle state.

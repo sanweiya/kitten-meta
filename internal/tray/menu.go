@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/cx/kitten-meta/internal/ipc"
+	"github.com/sanweiya/kitten-meta/internal/ipc"
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/prop"
 )

@@ -1,4 +1,4 @@
-module github.com/cx/kitten-meta
+module github.com/sanweiya/kitten-meta
 
 go 1.26.0
 

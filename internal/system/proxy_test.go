@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/sanweiya/kitten-meta/internal/paths"
 )
 
 func TestGVariantString(t *testing.T) {
