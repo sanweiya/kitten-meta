@@ -34,6 +34,10 @@ const (
 	idAutostart   int32 = 16
 	idCopyEnv     int32 = 17
 	idSep4        int32 = 18
+	idRestart     int32 = 19
+	idNode        int32 = 20
+	idNodeBase    int32 = 2000
+	idSep5        int32 = 21
 )
 
 // MenuItem is a node in the tray menu.
@@ -125,8 +129,19 @@ func (m *menuService) SetState(state ipc.State, connected bool) {
 func menuStateEqual(a, b ipc.State) bool {
 	if a.AppRunning != b.AppRunning || a.CoreState != b.CoreState ||
 		a.Mode != b.Mode || a.TUN != b.TUN || a.SystemProxy != b.SystemProxy || a.SystemProxyPref != b.SystemProxyPref ||
-		a.Autostart != b.Autostart || a.AllowLAN != b.AllowLAN {
+		a.Autostart != b.Autostart || a.AllowLAN != b.AllowLAN ||
+		a.ProfileID != b.ProfileID || a.ProfileName != b.ProfileName ||
+		a.CurrentGroup != b.CurrentGroup || a.CurrentNode != b.CurrentNode ||
+		a.ProxyGroup != b.ProxyGroup {
 		return false
+	}
+	if len(a.ProxyNodes) != len(b.ProxyNodes) {
+		return false
+	}
+	for i := range a.ProxyNodes {
+		if a.ProxyNodes[i] != b.ProxyNodes[i] {
+			return false
+		}
 	}
 	if len(a.Profiles) != len(b.Profiles) {
 		return false
@@ -312,27 +327,115 @@ func (m *menuService) buildLocked() []MenuItem {
 			{ID: idQuit, Label: "退出", Enabled: true, Visible: true, Type: "standard"},
 		}
 	}
-	pauseLabel := "暂停"
-	if state.CoreState == "starting" || state.CoreState == "stopping" {
-		pauseLabel = "正在切换…"
+	coreLabel := "启动内核"
+	switch state.CoreState {
+	case "running":
+		coreLabel = "停止内核"
+	case "starting":
+		coreLabel = "正在启动…"
+	case "stopping":
+		coreLabel = "正在停止…"
 	}
-	paused := state.CoreState == "stopped"
-	return []MenuItem{
-		{ID: idShow, Label: "显示", Enabled: true, Visible: true, Type: "standard"},
-		{ID: idToggle, Label: pauseLabel, Enabled: state.CoreState != "starting" && state.CoreState != "stopping", Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(paused)},
+	busy := state.CoreState == "starting" || state.CoreState == "stopping"
+	modeMenu := MenuItem{
+		ID:      idMode,
+		Label:   "代理模式：" + modeCN(state.Mode),
+		Enabled: true,
+		Visible: true,
+		Type:    "standard",
+		Children: []MenuItem{
+			{ID: idModeRule, Label: "规则", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Mode == "rule")},
+			{ID: idModeGlobal, Label: "全局", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Mode == "global")},
+			{ID: idModeDirect, Label: "直连", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Mode == "direct")},
+		},
+	}
+	items := []MenuItem{
+		{ID: idShow, Label: "打开主界面", Enabled: true, Visible: true, Type: "standard"},
+		{ID: idToggle, Label: coreLabel, Enabled: !busy, Visible: true, Type: "standard"},
+		{ID: idRestart, Label: "重启内核", Enabled: !busy && (state.CoreState == "running" || state.CoreState == "error"), Visible: true, Type: "standard"},
 		{ID: idSep1, Type: "separator", Visible: true, Enabled: false},
-		{ID: idModeRule, Label: "规则", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Mode == "rule")},
-		{ID: idModeGlobal, Label: "全局", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Mode == "global")},
-		{ID: idModeDirect, Label: "直连", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Mode == "direct")},
-		{ID: idSep2, Type: "separator", Visible: true, Enabled: false},
-		{ID: idTUN, Label: "虚拟网卡", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.TUN)},
-		{ID: idSystemProxy, Label: "系统代理", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.SystemProxy)},
-		{ID: idSep3, Type: "separator", Visible: true, Enabled: false},
-		{ID: idAutostart, Label: "自启动", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Autostart)},
-		{ID: idCopyEnv, Label: "复制环境变量", Enabled: true, Visible: true, Type: "standard"},
-		{ID: idSep4, Type: "separator", Visible: true, Enabled: false},
-		{ID: idQuit, Label: "退出", Enabled: true, Visible: true, Type: "standard"},
+		modeMenu,
 	}
+	if state.CoreState == "running" && state.ProxyGroup != "" && len(state.ProxyNodes) > 0 {
+		nodeChildren := make([]MenuItem, 0, len(state.ProxyNodes))
+		for i, name := range state.ProxyNodes {
+			if i >= 100 {
+				break
+			}
+			nodeChildren = append(nodeChildren, MenuItem{
+				ID:         idNodeBase + int32(i),
+				Label:      name,
+				Enabled:    true,
+				Visible:    true,
+				Type:       "standard",
+				ToggleType: "checkmark",
+				Toggle:     boolInt(name == state.CurrentNode),
+			})
+		}
+		nodeLabel := "切换节点"
+		if state.CurrentNode != "" {
+			nodeLabel = "节点：" + truncateRunes(state.CurrentNode, 24)
+		}
+		items = append(items, MenuItem{
+			ID:       idNode,
+			Label:    nodeLabel,
+			Enabled:  true,
+			Visible:  true,
+			Type:     "standard",
+			Children: nodeChildren,
+		})
+	}
+	if len(state.Profiles) > 0 {
+		profileChildren := make([]MenuItem, 0, len(state.Profiles))
+		for i, p := range state.Profiles {
+			if i >= 100 {
+				break
+			}
+			profileChildren = append(profileChildren, MenuItem{
+				ID:         idProfileBase + int32(i),
+				Label:      p.Name,
+				Enabled:    true,
+				Visible:    true,
+				Type:       "standard",
+				ToggleType: "checkmark",
+				Toggle:     boolInt(p.Current),
+			})
+		}
+		profileLabel := "切换配置"
+		if state.ProfileName != "" {
+			profileLabel = "配置：" + truncateRunes(state.ProfileName, 24)
+		}
+		items = append(items, MenuItem{
+			ID:       idProfile,
+			Label:    profileLabel,
+			Enabled:  true,
+			Visible:  true,
+			Type:     "standard",
+			Children: profileChildren,
+		})
+	}
+	isRemote := false
+	for _, p := range state.Profiles {
+		if p.ID == state.ProfileID && p.Kind == "remote" {
+			isRemote = true
+			break
+		}
+	}
+	if isRemote {
+		items = append(items, MenuItem{ID: idUpdate, Label: "更新当前订阅", Enabled: true, Visible: true, Type: "standard"})
+	}
+	items = append(items,
+		MenuItem{ID: idSep3, Type: "separator", Visible: true, Enabled: false},
+		MenuItem{ID: idSystemProxy, Label: "系统代理", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.SystemProxy)},
+		MenuItem{ID: idTUN, Label: "虚拟网卡", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.TUN)},
+		MenuItem{ID: idLAN, Label: "允许局域网", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.AllowLAN)},
+		MenuItem{ID: idSep4, Type: "separator", Visible: true, Enabled: false},
+		MenuItem{ID: idAutostart, Label: "自启动", Enabled: true, Visible: true, Type: "standard", ToggleType: "checkmark", Toggle: boolInt(state.Autostart)},
+		MenuItem{ID: idCopyEnv, Label: "复制环境变量", Enabled: true, Visible: true, Type: "standard"},
+		MenuItem{ID: idSep5, Type: "separator", Visible: true, Enabled: false},
+		MenuItem{ID: idQuit, Label: "退出", Enabled: true, Visible: true, Type: "standard"},
+	)
+	return items
 }
 
 func shortBytes(n int64) string {
@@ -370,12 +473,16 @@ func (m *menuService) action(id int32) (string, map[string]any, bool) {
 		return ipc.CmdShow, nil, true
 	case id == idToggle:
 		return ipc.CmdToggleCore, nil, true
+	case id == idRestart:
+		return ipc.CmdRestart, nil, true
 	case id == idSystemProxy:
 		// If the core is paused the preference may still be on, but the
 		// desktop proxy is off; clicking should bring it back up.
 		return ipc.CmdSetSystemProxy, map[string]any{"enabled": !state.SystemProxy}, true
 	case id == idTUN:
 		return ipc.CmdSetTUN, map[string]any{"enabled": !state.TUN}, true
+	case id == idLAN:
+		return ipc.CmdSetLAN, map[string]any{"enabled": !state.AllowLAN}, true
 	case id == idModeRule:
 		return ipc.CmdSetMode, map[string]any{"mode": "rule"}, true
 	case id == idModeGlobal:
@@ -399,8 +506,21 @@ func (m *menuService) action(id int32) (string, map[string]any, bool) {
 		if idx < len(state.Profiles) {
 			return ipc.CmdSelectProfile, map[string]any{"id": state.Profiles[idx].ID}, true
 		}
+	case id >= idNodeBase && id < idNodeBase+100:
+		idx := int(id - idNodeBase)
+		if state.ProxyGroup != "" && idx < len(state.ProxyNodes) {
+			return ipc.CmdSelectProxy, map[string]any{"group": state.ProxyGroup, "name": state.ProxyNodes[idx]}, true
+		}
 	}
 	return "", nil, false
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max || max <= 1 {
+		return s
+	}
+	return string(r[:max-1]) + "…"
 }
 
 // dbusmenuIntrospect is the introspection description of the menu object.

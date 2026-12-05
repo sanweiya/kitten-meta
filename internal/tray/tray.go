@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -51,6 +53,8 @@ func Run(opts Options) error {
 	}
 	t.sni = sni
 	defer sni.Close()
+	runtime.GC()
+	debug.FreeOSMemory()
 	client := ipc.NewClient(opts.Socket, t.onState, t.onGone)
 	t.client = client
 	client.Start(ctx)
@@ -147,7 +151,7 @@ func (a *app) menu(id int32) {
 	// failures and for actions whose result is otherwise invisible.
 	timeout := 15 * time.Second
 	switch cmd {
-	case ipc.CmdToggleCore, ipc.CmdSetSystemProxy, ipc.CmdSetTUN,
+	case ipc.CmdToggleCore, ipc.CmdRestart, ipc.CmdSetSystemProxy, ipc.CmdSetTUN,
 		ipc.CmdSetLAN, ipc.CmdSelectProfile, ipc.CmdUpdateProfile:
 		timeout = 180 * time.Second
 	case ipc.CmdQuit:

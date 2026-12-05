@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 
 	"github.com/cx/kitten-meta/internal/paths"
 	"github.com/cx/kitten-meta/internal/tray"
@@ -12,6 +13,12 @@ import (
 )
 
 func main() {
+	if _, ok := os.LookupEnv("GOGC"); !ok {
+		debug.SetGCPercent(25)
+	}
+	if _, ok := os.LookupEnv("GOMEMLIMIT"); !ok {
+		debug.SetMemoryLimit(8 << 20)
+	}
 	var (
 		socket     = flag.String("socket", "", "Unix control socket path")
 		parentPID  = flag.Int("parent-pid", 0, "exit when this process disappears")

@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cx/kitten-meta/internal/ipc"
 	"github.com/godbus/dbus/v5"
@@ -52,9 +53,83 @@ type SNI struct {
 	pix           []IconPixmap
 }
 
+type menuSerializer struct {
+	mu       sync.Mutex
+	inflight uint32
+	done     chan struct{}
+}
+
+func newMenuSerializer() *menuSerializer {
+	return &menuSerializer{}
+}
+
+func (ms *menuSerializer) in(msg *dbus.Message) {
+	if msg == nil || msg.Type != dbus.TypeMethodCall || msg.Flags&dbus.FlagNoReplyExpected != 0 {
+		return
+	}
+	path, _ := msg.Headers[dbus.FieldPath].Value().(dbus.ObjectPath)
+	if path != menuPath {
+		return
+	}
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		ms.mu.Lock()
+		if ms.inflight == 0 {
+			ms.inflight = msg.Serial()
+			ms.done = make(chan struct{})
+			ms.mu.Unlock()
+			return
+		}
+		waitCh := ms.done
+		ms.mu.Unlock()
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			ms.mu.Lock()
+			ms.inflight = msg.Serial()
+			ms.done = make(chan struct{})
+			ms.mu.Unlock()
+			return
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-waitCh:
+			timer.Stop()
+		case <-timer.C:
+			ms.mu.Lock()
+			ms.inflight = msg.Serial()
+			ms.done = make(chan struct{})
+			ms.mu.Unlock()
+			return
+		}
+	}
+}
+
+func (ms *menuSerializer) out(msg *dbus.Message) {
+	if msg == nil || (msg.Type != dbus.TypeMethodReply && msg.Type != dbus.TypeError) {
+		return
+	}
+	replySerial, ok := msg.Headers[dbus.FieldReplySerial].Value().(uint32)
+	if !ok {
+		return
+	}
+	ms.mu.Lock()
+	if ms.inflight == replySerial {
+		ms.inflight = 0
+		if ms.done != nil {
+			close(ms.done)
+			ms.done = nil
+		}
+	}
+	ms.mu.Unlock()
+}
+
 // NewSNI connects to the session bus and registers a tray icon.
 func NewSNI(onShow, onToggle func(), onMenu func(id int32)) (*SNI, error) {
-	conn, err := dbus.SessionBus()
+	ser := newMenuSerializer()
+	conn, err := dbus.ConnectSessionBus(
+		dbus.WithIncomingInterceptor(ser.in),
+		dbus.WithOutgoingInterceptor(ser.out),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("无法连接会话 D-Bus：%w", err)
 	}
@@ -68,7 +143,16 @@ func NewSNI(onShow, onToggle func(), onMenu func(id int32)) (*SNI, error) {
 		_ = conn.Close()
 		return nil, errors.New("托盘图标已存在")
 	}
-	s := &SNI{conn: conn, service: service, onShow: onShow, onToggle: onToggle, onMenu: onMenu}
+	initPix := BuildPixmaps("stopped")
+	s := &SNI{
+		conn:          conn,
+		service:       service,
+		onShow:        onShow,
+		onToggle:      onToggle,
+		onMenu:        onMenu,
+		lastIconState: "stopped",
+		pix:           initPix,
+	}
 	EnsureIcon()
 	menu, err := newMenuService(conn, func(id int32) {
 		if s.onMenu != nil {
@@ -86,14 +170,14 @@ func NewSNI(onShow, onToggle func(), onMenu func(id int32)) (*SNI, error) {
 			"Id":                  {Value: "kitten-meta", Emit: prop.EmitConst},
 			"Title":               {Value: "Kitten Meta", Emit: prop.EmitTrue},
 			"Status":              {Value: "Passive", Emit: prop.EmitTrue},
-			"IconName":            {Value: "kitten-meta", Emit: prop.EmitTrue},
-			"IconPixmap":          {Value: BuildPixmaps("stopped"), Emit: prop.EmitTrue},
+			"IconName":            {Value: "", Emit: prop.EmitTrue},
+			"IconPixmap":          {Value: initPix, Emit: prop.EmitTrue},
 			"OverlayIconName":     {Value: "", Emit: prop.EmitTrue},
 			"OverlayIconPixmap":   {Value: []IconPixmap{}, Emit: prop.EmitTrue},
 			"AttentionIconName":   {Value: "", Emit: prop.EmitTrue},
 			"AttentionIconPixmap": {Value: []IconPixmap{}, Emit: prop.EmitTrue},
 			"AttentionMovieName":  {Value: "", Emit: prop.EmitTrue},
-			"ToolTip":             {Value: toolTip(), Emit: prop.EmitTrue},
+			"ToolTip":             {Value: toolTip("未连接"), Emit: prop.EmitTrue},
 			"ItemIsMenu":          {Value: false, Emit: prop.EmitConst},
 			"Menu":                {Value: menuPath, Emit: prop.EmitConst},
 			"WindowId":            {Value: int32(0), Emit: prop.EmitConst},
@@ -164,7 +248,11 @@ func (s *SNI) Update(state ipc.State, connected bool) {
 	if connected {
 		switch state.CoreState {
 		case "running":
-			subtitle = fmt.Sprintf("%s · %s · ↓ %s/s ↑ %s/s", state.ProfileName, modeCN(state.Mode), shortBytes(state.SpeedDown), shortBytes(state.SpeedUp))
+			if state.CurrentNode != "" {
+				subtitle = fmt.Sprintf("%s · %s · %s · ↓ %s/s ↑ %s/s", state.ProfileName, state.CurrentNode, modeCN(state.Mode), shortBytes(state.SpeedDown), shortBytes(state.SpeedUp))
+			} else {
+				subtitle = fmt.Sprintf("%s · %s · ↓ %s/s ↑ %s/s", state.ProfileName, modeCN(state.Mode), shortBytes(state.SpeedDown), shortBytes(state.SpeedUp))
+			}
 		case "starting":
 			subtitle = "内核正在启动"
 		case "stopping":
@@ -195,17 +283,15 @@ func (s *SNI) Update(state ipc.State, connected bool) {
 	}
 	tipKey := title + "\x00" + subtitle + "\x00" + state.CoreState
 	if tipKey != s.lastTooltip {
-		s.props.SetMust("org.kde.StatusNotifierItem", "ToolTip", ToolTip{
-			IconName: "kitten-meta", IconPixmap: pix, Title: title, Subtitle: subtitle,
-		})
+		s.props.SetMust("org.kde.StatusNotifierItem", "ToolTip", toolTip(subtitle))
 		_ = s.conn.Emit(sniPath, "org.kde.StatusNotifierItem.NewToolTip")
 		s.lastTooltip = tipKey
 	}
 	s.menu.SetState(state, connected)
 }
 
-func toolTip() ToolTip {
-	return ToolTip{IconName: "kitten-meta", IconPixmap: BuildPixmaps("stopped"), Title: "Kitten Meta", Subtitle: "未连接"}
+func toolTip(subtitle string) ToolTip {
+	return ToolTip{IconName: "kitten-meta", IconPixmap: []IconPixmap{}, Title: "Kitten Meta", Subtitle: subtitle}
 }
 
 func modeCN(mode string) string {
