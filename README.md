@@ -1,7 +1,6 @@
-<div align="center">
-  <img src="assets/kitten-meta.svg" alt="Kitten Meta" width="96" height="96" />
-  <h1>Kitten Meta</h1>
-</div>
+# Kitten Meta
+
+<img src="assets/kitten-meta.svg" width="72" alt="Kitten Meta">
 
 **Kitten Meta** 是一个使用 Go、[Bubble Tea](https://github.com/charmbracelet/bubbletea) 与 [mihomo](https://github.com/MetaCubeX/mihomo) 内核打造的 Linux 终端代理控制台。它提供覆盖「概览、代理、订阅、连接、规则、日志、设置」的键盘优先 + 全鼠标交互 TUI，并通过独立后台服务 `kitten-meta-daemon` 与纯 Go 系统托盘 `kitten-meta-tray` 管理内核生命周期与系统代理——关闭终端窗口不会断网，重新打开 TUI 即可接管现有内核。
 
