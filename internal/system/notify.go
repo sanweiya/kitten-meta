@@ -3,6 +3,7 @@ package system
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -28,15 +29,24 @@ func Notify(title, body string) {
 
 // ActivateWindow tries to raise the terminal window running the TUI.
 func ActivateWindow() bool {
-	if _, err := exec.LookPath("wmctrl"); err != nil {
-		return false
+	if _, err := exec.LookPath("wmctrl"); err == nil {
+		for _, title := range []string{"Kitten Meta", "kitten-meta"} {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err := exec.CommandContext(ctx, "wmctrl", "-a", title).Run()
+			cancel()
+			if err == nil {
+				return true
+			}
+		}
 	}
-	for _, title := range []string{"Kitten Meta", "kitten-meta"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := exec.CommandContext(ctx, "wmctrl", "-a", title).Run()
-		cancel()
-		if err == nil {
-			return true
+	if _, err := exec.LookPath("xdotool"); err == nil {
+		for _, title := range []string{"Kitten Meta", "kitten-meta"} {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err := exec.CommandContext(ctx, "xdotool", "search", "--name", title, "windowactivate").Run()
+			cancel()
+			if err == nil {
+				return true
+			}
 		}
 	}
 	return false
@@ -54,7 +64,16 @@ func OpenPath(path string) error { return OpenURI(path) }
 
 // TerminalHint returns a command that can launch the TUI in a terminal.
 func TerminalHint() string {
-	for _, term := range []string{"x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "kitty", "alacritty", "xterm"} {
+	if term := strings.TrimSpace(os.Getenv("TERMINAL")); term != "" {
+		if p, err := exec.LookPath(term); err == nil {
+			return p
+		}
+	}
+	for _, term := range []string{
+		"x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal",
+		"mate-terminal", "tilix", "terminator", "kitty", "alacritty",
+		"wezterm", "foot", "ghostty", "lxterminal", "xterm",
+	} {
 		if p, err := exec.LookPath(term); err == nil {
 			return p
 		}
@@ -90,12 +109,18 @@ func terminalArgs(base, bin string, args ...string) []string {
 	switch {
 	case strings.Contains(base, "wrapper"):
 		out = append([]string{"-T", "Kitten Meta", "-e", bin}, args...)
-	case strings.HasPrefix(base, "gnome-terminal"):
+	case strings.HasPrefix(base, "gnome-terminal"), strings.HasPrefix(base, "mate-terminal"):
 		out = append([]string{"--title=Kitten Meta", "--", bin}, args...)
 	case strings.HasPrefix(base, "xfce4-terminal"):
 		out = append([]string{"--title=Kitten Meta", "-x", bin}, args...)
 	case strings.HasPrefix(base, "konsole"):
 		out = append([]string{"-p", "tabtitle=Kitten Meta", "-e", bin}, args...)
+	case strings.HasPrefix(base, "wezterm"):
+		out = append([]string{"start", "--", bin}, args...)
+	case strings.HasPrefix(base, "kitty"):
+		out = append([]string{"--title", "Kitten Meta", bin}, args...)
+	case strings.HasPrefix(base, "alacritty"), strings.HasPrefix(base, "foot"):
+		out = append([]string{"--title", "Kitten Meta", "-e", bin}, args...)
 	default:
 		out = append([]string{"-e", bin}, args...)
 	}

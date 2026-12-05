@@ -120,7 +120,7 @@ func runDesktop(p paths.Paths, opts Options) error {
 		system.Notify("Kitten Meta 启动失败", "读取设置失败："+err.Error())
 		return err
 	}
-	if !desktopShouldOpenTUI(opts.Page, st.Snapshot().SilentStart) {
+	if !desktopShouldOpenTUI(opts.Page, opts.Show, st.Snapshot().SilentStart) {
 		// Silent start never creates a TUI, but if one is already open it is
 		// still useful to raise that window instead of doing nothing.
 		focusExistingTUI(p, "")
@@ -145,8 +145,8 @@ func runDesktop(p paths.Paths, opts Options) error {
 	return nil
 }
 
-func desktopShouldOpenTUI(page string, silent bool) bool {
-	return page != "" || !silent
+func desktopShouldOpenTUI(page string, show, silent bool) bool {
+	return show || page != "" || !silent
 }
 
 // focusExistingTUI returns true when another TUI already holds the UI lock.

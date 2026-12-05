@@ -67,17 +67,21 @@ func Fetch(ctx context.Context, rawURL string, headers map[string]string, proxyP
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
-		req.Header.Set("User-Agent", version.UserAgent)
+		if req.Header.Get("User-Agent") == "" {
+			req.Header.Set("User-Agent", version.UserAgent)
+		}
 		if req.Header.Get("Accept") == "" {
 			req.Header.Set("Accept", "*/*")
 		}
 		resp, err := client.Do(req)
 		if err != nil {
+			client.CloseIdleConnections()
 			errs = append(errs, fmt.Sprintf("%s: %s", a.name, friendlyErr(err)))
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 		_ = resp.Body.Close()
+		client.CloseIdleConnections()
 		if readErr != nil {
 			errs = append(errs, fmt.Sprintf("%s: %s", a.name, friendlyErr(readErr)))
 			continue
@@ -128,11 +132,13 @@ func Download(ctx context.Context, rawURL string, proxyPort int, maxBytes int64,
 		req.Header.Set("User-Agent", version.UserAgent)
 		resp, err := client.Do(req)
 		if err != nil {
+			client.CloseIdleConnections()
 			last = err
 			continue
 		}
 		if resp.StatusCode >= 400 {
 			_ = resp.Body.Close()
+			client.CloseIdleConnections()
 			last = fmt.Errorf("HTTP %d", resp.StatusCode)
 			continue
 		}
@@ -147,6 +153,7 @@ func Download(ctx context.Context, rawURL string, proxyPort int, maxBytes int64,
 				done += int64(n)
 				if done > maxBytes {
 					_ = resp.Body.Close()
+					client.CloseIdleConnections()
 					return nil, fmt.Errorf("下载内容超过 %d MB", maxBytes>>20)
 				}
 				buf.Write(chunk[:n])
@@ -163,6 +170,7 @@ func Download(ctx context.Context, rawURL string, proxyPort int, maxBytes int64,
 			}
 		}
 		_ = resp.Body.Close()
+		client.CloseIdleConnections()
 		if last == nil {
 			return buf.Bytes(), nil
 		}
@@ -187,10 +195,14 @@ func proxyEndpoints(proxyPort int, u *url.URL) []proxyEndpoint {
 	seen := map[string]bool{}
 	var out []proxyEndpoint
 	add := func(name, proxy string) {
-		if proxy == "" || seen[proxy] {
+		key := proxy
+		if key == "" {
+			key = "__direct__"
+		}
+		if seen[key] {
 			return
 		}
-		seen[proxy] = true
+		seen[key] = true
 		out = append(out, proxyEndpoint{name: name, proxy: proxy})
 	}
 	loopback := isLoopbackHost(u.Hostname())
