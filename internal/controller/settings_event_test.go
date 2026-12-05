@@ -34,7 +34,7 @@ func newSettingsTestController(t *testing.T) *Controller {
 		settings:    st,
 		profiles:    profiles,
 		core:        core.New(p, st),
-		systemProxy: system.NewSystemProxy(p),
+		systemProxy: system.NewEnvSystemProxy(p),
 		state:       StateStopped,
 		events:      make(chan Event, 64),
 	}

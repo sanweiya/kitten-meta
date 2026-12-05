@@ -140,20 +140,33 @@ type ProfileStore struct {
 func LoadProfiles(indexPath, dir string) (*ProfileStore, error) {
 	s := &ProfileStore{index: indexPath, dir: dir, statsCache: map[string]cachedStats{}}
 	existed := false
+	migrated := false
 	if data, err := os.ReadFile(indexPath); err == nil {
 		var idx profileIndex
 		if err := json.Unmarshal(data, &idx); err != nil {
-			backup := indexPath + ".corrupt-" + time.Now().Format("20060102-150405")
+			ts := time.Now().Format("20060102-150405")
+			backup := indexPath + ".corrupt-" + ts
 			if rerr := os.Rename(indexPath, backup); rerr == nil {
 				log.Printf("订阅索引文件损坏，已备份至 %s 并重建：%v", backup, err)
 			} else {
 				log.Printf("订阅索引文件损坏（备份失败：%v），将重建：%v", rerr, err)
+			}
+			if quarantine := quarantineOrphanProfiles(dir, ts); quarantine != "" {
+				log.Printf("原配置 YAML 已隔离至 %s，可结合 %s 手动恢复", quarantine, backup)
 			}
 		} else {
 			existed = true
 			s.profiles = idx.Items
 			for i := range s.profiles {
 				s.profiles[i].Name = cleanName(s.profiles[i].Name, "未命名配置")
+				if idx.Version < 2 && s.profiles[i].Kind == KindRemote {
+					// Legacy index format did not track CustomName; preserve existing
+					// remote names so server Profile-Title headers will not overwrite renames.
+					s.profiles[i].CustomName = true
+				}
+			}
+			if idx.Version < 2 {
+				migrated = true
 			}
 			s.current = idx.Current
 		}
@@ -172,14 +185,53 @@ func LoadProfiles(indexPath, dir string) (*ProfileStore, error) {
 		if err := s.saveLocked(); err != nil {
 			return nil, err
 		}
+		migrated = false
 	}
 	if len(s.profiles) > 0 && s.findLocked(s.current) == nil {
 		s.current = s.profiles[0].ID
 		if err := s.saveLocked(); err != nil {
 			return nil, err
 		}
+		migrated = false
+	}
+	if migrated {
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
+}
+
+func quarantineOrphanProfiles(dir, ts string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var yamlFiles []string
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".yaml") {
+			continue
+		}
+		yamlFiles = append(yamlFiles, ent.Name())
+	}
+	if len(yamlFiles) == 0 {
+		return ""
+	}
+	qdir := filepath.Join(dir, "corrupt-orphans-"+ts)
+	if err := os.MkdirAll(qdir, 0o700); err != nil {
+		return ""
+	}
+	moved := 0
+	for _, name := range yamlFiles {
+		if err := os.Rename(filepath.Join(dir, name), filepath.Join(qdir, name)); err == nil {
+			moved++
+		}
+	}
+	if moved == 0 {
+		_ = os.Remove(qdir)
+		return ""
+	}
+	return qdir
 }
 
 // All returns profiles sorted by order.
@@ -479,6 +531,8 @@ func (s *ProfileStore) Update(id string, proxyPort int) (Profile, error) {
 		*item = prevItem
 		if prevReadErr == nil {
 			_ = atomicfile.WriteFile(filePath, prevBytes, 0o600)
+		} else if errors.Is(prevReadErr, os.ErrNotExist) {
+			_ = os.Remove(filePath)
 		}
 		return Profile{}, err
 	}
@@ -509,6 +563,8 @@ func (s *ProfileStore) SaveContent(id, text string) error {
 		item.UpdatedAt = prevUpdatedAt
 		if prevReadErr == nil {
 			_ = atomicfile.WriteFile(filePath, prevBytes, 0o600)
+		} else if errors.Is(prevReadErr, os.ErrNotExist) {
+			_ = os.Remove(filePath)
 		}
 		return err
 	}
@@ -750,7 +806,7 @@ func (s *ProfileStore) Path(id string) (string, error) {
 }
 
 func (s *ProfileStore) saveLocked() error {
-	idx := profileIndex{Version: 1, Current: s.current, Items: s.profiles}
+	idx := profileIndex{Version: 2, Current: s.current, Items: s.profiles}
 	data, err := json.MarshalIndent(idx, "", "  ")
 	if err != nil {
 		return err

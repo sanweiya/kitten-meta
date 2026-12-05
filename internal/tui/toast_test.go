@@ -14,14 +14,22 @@ import (
 // quietBackend only implements what actionDoneMsg reconciliation touches.
 type quietBackend struct {
 	Backend
-	saved string
+	saved    string
+	lastPage string
 }
 
 func (quietBackend) Settings() config.Settings       { return config.Defaults() }
 func (quietBackend) Snapshot() controller.Snapshot   { return controller.Snapshot{} }
 func (quietBackend) Events() <-chan controller.Event { return nil }
+func (quietBackend) Profiles() []controller.ProfileSummary {
+	return nil
+}
 func (q *quietBackend) SaveProfileContent(_, text string) error {
 	q.saved = text
+	return nil
+}
+func (q *quietBackend) SetLastPage(page string) error {
+	q.lastPage = page
 	return nil
 }
 
@@ -154,6 +162,29 @@ func TestCtrlCQuitsInsideModalAndSearch(t *testing.T) {
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	if cmd == nil || cmd() != tea.Quit() {
 		t.Fatal("Ctrl+C did not quit from searchMode")
+	}
+}
+
+func TestNavigateRoundTripDoesNotPersistStalePage(t *testing.T) {
+	qb := &quietBackend{}
+	st := config.Defaults()
+	st.LastPage = "overview"
+	m := &Model{
+		ctrl:     qb,
+		settings: st,
+		page:     PageOverview,
+	}
+	m.navigate(PageProfiles, true)
+	seqProfiles := m.pageSaveSeq
+	m.navigate(PageOverview, true)
+
+	// Fire the stale timer from visiting Profiles after returning to Overview.
+	m.Update(saveLastPageMsg{seq: seqProfiles, page: "profiles"})
+	if m.settings.LastPage != "overview" {
+		t.Fatalf("stale page tick overwrote LastPage to %q", m.settings.LastPage)
+	}
+	if qb.lastPage != "" {
+		t.Fatalf("stale SetLastPage invoked with %q", qb.lastPage)
 	}
 }
 

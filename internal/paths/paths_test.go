@@ -3,6 +3,8 @@ package paths
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -68,5 +70,51 @@ func TestRotateLog(t *testing.T) {
 	}
 	if info, err := os.Stat(logPath + ".1"); err != nil || info.Size() != 2048 {
 		t.Fatalf("rotated log stat = (%v, %v)", info, err)
+	}
+}
+
+func TestWithSocketScopesDaemonLock(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("KITTEN_META_RUNTIME", base)
+	p := Resolve()
+	p2 := p.WithSocket(filepath.Join(base, "custom.sock"))
+	if p.DaemonLock == p2.DaemonLock {
+		t.Fatalf("expected distinct daemon lock paths, both %q", p.DaemonLock)
+	}
+	if !strings.HasSuffix(p2.DaemonLock, "custom.sock.daemon.lock") {
+		t.Fatalf("unexpected custom daemon lock %q", p2.DaemonLock)
+	}
+	if !IsLockContention(syscall.EWOULDBLOCK) || !IsLockContention(syscall.EAGAIN) {
+		t.Fatal("expected EWOULDBLOCK/EAGAIN to be detected as lock contention")
+	}
+	if IsLockContention(syscall.ENOLCK) {
+		t.Fatal("ENOLCK must not be treated as lock contention")
+	}
+}
+
+func TestRotatingWriterKeepsSizeBounded(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "daemon.log")
+	w, err := OpenRotatingWriter(logPath, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	chunk := strings.Repeat("a", 60) + "\n"
+	for i := 0; i < 4; i++ {
+		if _, err := w.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > 100 {
+		t.Fatalf("active log size = %d, want <= 100", info.Size())
+	}
+	backup, err := os.Stat(logPath + ".1")
+	if err != nil || backup.Size() == 0 {
+		t.Fatalf("expected non-empty rotated backup, stat=(%v, %v)", backup, err)
 	}
 }

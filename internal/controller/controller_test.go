@@ -2,10 +2,12 @@ package controller
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/core"
@@ -167,12 +169,147 @@ func TestOnCoreExitIgnoresStoppedState(t *testing.T) {
 		paths:       p,
 		settings:    st,
 		core:        core.New(p, st),
-		systemProxy: system.NewSystemProxy(p),
+		systemProxy: system.NewEnvSystemProxy(p),
 		state:       StateStopped,
 		events:      make(chan Event, 16),
 	}
 	c.onCoreExit(1, errors.New("exit 1"))
 	if c.state != StateStopped || c.lastErr != "" {
 		t.Fatalf("stale onCoreExit mutated stopped controller: state=%v err=%q", c.state, c.lastErr)
+	}
+}
+
+func TestSyncInitialSystemProxyDoesNotOverwriteConcurrentDisable(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Fake gsettings reports manual proxy on port 7890 on the first probe,
+	// stalling long enough for SetSystemProxy(false) to race if unguarded.
+	gsettings := filepath.Join(fakeBin, "gsettings")
+	script := `#!/bin/sh
+case "$1 $2 $3" in
+  "list-schemas  ") echo "org.gnome.system.proxy" ;;
+  "get org.gnome.system.proxy mode") echo "'manual'" ;;
+  "get org.gnome.system.proxy.http host") sleep 0.08; echo "'127.0.0.1'" ;;
+  "get org.gnome.system.proxy.http port") echo "7900" ;;
+  *) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(gsettings, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+":/usr/bin:/bin")
+	t.Setenv("XDG_CURRENT_DESKTOP", "GNOME")
+
+	p := paths.Paths{
+		Data:       dir,
+		Profiles:   filepath.Join(dir, "profiles"),
+		Settings:   filepath.Join(dir, "settings.json"),
+		ProfileIdx: filepath.Join(dir, "profiles.json"),
+		State:      filepath.Join(dir, "state"),
+	}
+	if err := os.MkdirAll(p.State, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := config.LoadSettings(p.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := config.LoadProfiles(p.ProfileIdx, p.Profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{
+		paths:       p,
+		settings:    st,
+		profiles:    profiles,
+		core:        core.New(p, st),
+		systemProxy: system.NewSystemProxy(p),
+		state:       StateStopped,
+		events:      make(chan Event, 32),
+	}
+
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		c.syncInitialSystemProxy()
+	}()
+	time.Sleep(15 * time.Millisecond)
+	if err := c.SetSystemProxy(false); err != nil {
+		t.Fatalf("SetSystemProxy(false): %v", err)
+	}
+	<-syncDone
+
+	if c.Snapshot().SystemProxy {
+		t.Fatal("syncInitialSystemProxy restored proxyActive=true after SetSystemProxy(false)")
+	}
+	if c.Settings().SystemProxyPreference {
+		t.Fatal("syncInitialSystemProxy restored SystemProxyPreference=true after SetSystemProxy(false)")
+	}
+}
+
+func TestSetSystemProxyDisableFailurePreservesActiveState(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gsettings := filepath.Join(fakeBin, "gsettings")
+	script := `#!/bin/sh
+case "$1 $2 $3" in
+  "list-schemas  ") echo "org.gnome.system.proxy" ;;
+  "get org.gnome.system.proxy mode") echo "'manual'" ;;
+  "get org.gnome.system.proxy.http host") echo "'127.0.0.1'" ;;
+  "get org.gnome.system.proxy.http port") echo "7900" ;;
+  "set org.gnome.system.proxy mode") exit 1 ;;
+  *) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(gsettings, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+":/usr/bin:/bin")
+	t.Setenv("XDG_CURRENT_DESKTOP", "GNOME")
+
+	p := paths.Paths{
+		Data:       dir,
+		Profiles:   filepath.Join(dir, "profiles"),
+		Settings:   filepath.Join(dir, "settings.json"),
+		ProfileIdx: filepath.Join(dir, "profiles.json"),
+		State:      filepath.Join(dir, "state"),
+	}
+	if err := os.MkdirAll(p.State, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := config.LoadSettings(p.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := config.LoadProfiles(p.ProfileIdx, p.Profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Set(func(s *config.Settings) { s.SystemProxyPreference = true })
+	c := &Controller{
+		paths:       p,
+		settings:    st,
+		profiles:    profiles,
+		core:        core.New(p, st),
+		systemProxy: system.NewSystemProxy(p),
+		state:       StateStopped,
+		proxyActive: true,
+		events:      make(chan Event, 32),
+	}
+
+	if err := c.SetSystemProxy(false); err == nil {
+		t.Fatal("expected SetSystemProxy(false) error when gsettings fails")
+	}
+	if !c.Snapshot().SystemProxy {
+		t.Fatal("proxyActive became false despite Disable failure while proxy remained enabled")
+	}
+	if !c.Settings().SystemProxyPreference {
+		t.Fatal("SystemProxyPreference was cleared despite proxy remaining active")
 	}
 }

@@ -55,6 +55,7 @@ var proxyEnvKeys = []string{"http_proxy", "https_proxy", "all_proxy", "no_proxy"
 type SystemProxy struct {
 	paths      paths.Paths
 	detectOnce sync.Once
+	backendMu  sync.RWMutex
 	backend    ProxyBackend
 	runCmd     func(ctx context.Context, name string, args ...string) ([]byte, error)
 	lookPath   func(file string) (string, error)
@@ -69,23 +70,44 @@ func NewSystemProxy(p paths.Paths) *SystemProxy {
 	return sp
 }
 
-func (s *SystemProxy) ensureBackend() ProxyBackend {
-	s.detectOnce.Do(func() {
-		if s.hasGSettings() {
-			s.backend = BackendGSettings
-		} else {
-			s.backend = BackendEnv
-		}
-	})
+// NewEnvSystemProxy creates a SystemProxy pinned to BackendEnv with external
+// command probing disabled, suitable for isolated unit tests.
+func NewEnvSystemProxy(p paths.Paths) *SystemProxy {
+	sp := &SystemProxy{
+		paths:    p,
+		backend:  BackendEnv,
+		lookPath: func(string) (string, error) { return "", os.ErrNotExist },
+		runCmd:   func(context.Context, string, ...string) ([]byte, error) { return nil, os.ErrNotExist },
+	}
+	sp.detectOnce.Do(func() {})
+	return sp
+}
+
+func (s *SystemProxy) currentBackend() ProxyBackend {
+	s.backendMu.RLock()
+	defer s.backendMu.RUnlock()
 	return s.backend
 }
 
-// Backend returns the selected backend.
-func (s *SystemProxy) Backend() ProxyBackend { return s.ensureBackend() }
+func (s *SystemProxy) ensureBackend() ProxyBackend {
+	s.detectOnce.Do(func() {
+		b := BackendEnv
+		if s.hasGSettings() {
+			b = BackendGSettings
+		}
+		s.backendMu.Lock()
+		s.backend = b
+		s.backendMu.Unlock()
+	})
+	return s.currentBackend()
+}
+
+// Backend returns the currently known backend without blocking on initial probing.
+func (s *SystemProxy) Backend() ProxyBackend { return s.currentBackend() }
 
 // BackendLabel is a short Chinese description.
 func (s *SystemProxy) BackendLabel() string {
-	if s.ensureBackend() == BackendGSettings {
+	if s.currentBackend() == BackendGSettings {
 		return "桌面 GSettings"
 	}
 	return "会话环境变量"
@@ -421,28 +443,40 @@ func (s *SystemProxy) applyEnv(port int) (string, error) {
 	if err := atomicfile.WriteFile(s.envFile(), []byte(b.String()), 0o600); err != nil {
 		return "", fmt.Errorf("写入代理环境变量失败：%w", err)
 	}
-	s.publishEnvChanges(values, nil)
+	_ = s.publishEnvChanges(values, nil)
 	return "系统代理已写入会话环境，新启动的应用生效", nil
 }
 
 func (s *SystemProxy) disableEnv() (string, error) {
 	fileWritten := s.readEnvFileValues()
-	if err := os.Remove(s.envFile()); err != nil && !os.IsNotExist(err) {
-		return "", fmt.Errorf("移除代理环境变量失败：%w", err)
-	}
+	sysEnv, hasSys := s.readSystemdEnv()
 	if data, err := os.ReadFile(s.envBackupPath()); err == nil {
 		var b envBackup
 		if json.Unmarshal(data, &b) == nil && b.Present != nil {
 			restore := map[string]string{}
 			var unset []string
 			for _, k := range proxyEnvKeys {
+				if hasSys {
+					if expected, wrote := b.Written[k]; wrote {
+						// Do not overwrite or unset variables manually modified by the user
+						// while Kitten Meta proxy was active.
+						if cur, exists := sysEnv[k]; exists && cur != expected {
+							continue
+						}
+					}
+				}
 				if b.Present[k] {
 					restore[k] = b.Values[k]
 				} else {
 					unset = append(unset, k)
 				}
 			}
-			s.publishEnvChanges(restore, unset)
+			if err := s.publishEnvChanges(restore, unset); err != nil {
+				return "", err
+			}
+			if err := os.Remove(s.envFile()); err != nil && !os.IsNotExist(err) {
+				return "", fmt.Errorf("移除代理环境变量失败：%w", err)
+			}
 			_ = os.Remove(s.envBackupPath())
 			if len(restore) > 0 {
 				return "系统代理已关闭，已恢复原有代理环境变量", nil
@@ -453,7 +487,6 @@ func (s *SystemProxy) disableEnv() (string, error) {
 	}
 	// Fallback without backup: only unset variables still matching values written by Kitten Meta.
 	if len(fileWritten) > 0 {
-		sysEnv, hasSys := s.readSystemdEnv()
 		var unset []string
 		for _, k := range proxyEnvKeys {
 			expected, ok := fileWritten[k]
@@ -468,12 +501,23 @@ func (s *SystemProxy) disableEnv() (string, error) {
 				unset = append(unset, k)
 			}
 		}
-		s.publishEnvChanges(nil, unset)
+		if err := s.publishEnvChanges(nil, unset); err != nil {
+			return "", err
+		}
+	}
+	if err := os.Remove(s.envFile()); err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("移除代理环境变量失败：%w", err)
 	}
 	return "系统代理已关闭", nil
 }
 
-func (s *SystemProxy) publishEnvChanges(setValues map[string]string, unsetKeys []string) {
+func (s *SystemProxy) publishEnvChanges(setValues map[string]string, unsetKeys []string) error {
+	var firstErr error
+	record := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if len(setValues) > 0 {
 		keys := make([]string, 0, len(setValues))
 		for k := range setValues {
@@ -484,24 +528,46 @@ func (s *SystemProxy) publishEnvChanges(setValues map[string]string, unsetKeys [
 		for _, k := range keys {
 			pairs = append(pairs, k+"="+setValues[k])
 		}
-		s.runQuiet("dbus-update-activation-environment", pairs...)
-		s.runQuiet("systemctl", append([]string{"--user", "set-environment"}, pairs...)...)
+		record(s.runEnvTool("dbus-update-activation-environment", pairs...))
+		record(s.runEnvTool("systemctl", append([]string{"--user", "set-environment"}, pairs...)...))
 	}
 	if len(unsetKeys) > 0 {
 		keys := append([]string(nil), unsetKeys...)
 		sort.Strings(keys)
 		// systemd expects names only; D-Bus activation has no unset operation, so clear values there.
-		s.runQuiet("systemctl", append([]string{"--user", "unset-environment"}, keys...)...)
+		record(s.runEnvTool("systemctl", append([]string{"--user", "unset-environment"}, keys...)...))
 		empty := make([]string, 0, len(keys))
 		for _, k := range keys {
 			empty = append(empty, k+"=")
 		}
-		s.runQuiet("dbus-update-activation-environment", empty...)
+		record(s.runEnvTool("dbus-update-activation-environment", empty...))
 	}
+	return firstErr
 }
 
-func (s *SystemProxy) runQuiet(name string, args ...string) {
+func (s *SystemProxy) runEnvTool(name string, args ...string) error {
+	if s.runCmd == nil {
+		if _, err := s.lookup(name); err != nil {
+			return nil
+		}
+		if name == "dbus-update-activation-environment" && os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+			return nil
+		}
+		if name == "systemctl" {
+			if _, ok := s.readSystemdEnv(); !ok {
+				return nil
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = s.execOutput(ctx, name, args...)
+	out, err := s.execOutput(ctx, name, args...)
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("更新会话代理环境变量失败（%s）：%v: %s", name, err, msg)
+		}
+		return fmt.Errorf("更新会话代理环境变量失败（%s）：%w", name, err)
+	}
+	return nil
 }

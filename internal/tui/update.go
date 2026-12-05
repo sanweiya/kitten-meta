@@ -70,7 +70,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case saveLastPageMsg:
-		if msg.seq == m.pageSaveSeq && m.ctrl != nil && msg.page != m.settings.LastPage {
+		if msg.seq == m.pageSaveSeq && m.ctrl != nil && msg.page == m.currentPageID() && msg.page != m.settings.LastPage {
 			m.settings.LastPage = msg.page
 			go func(p string) { _ = m.ctrl.SetLastPage(p) }(msg.page)
 		}

@@ -59,7 +59,7 @@ make install-user
 - **路径隔离变量**（见 `internal/paths/paths.go`）：
   - `KITTEN_META_HOME`（数据目录）
   - `KITTEN_META_CONFIG`（配置目录）
-  - `KITTEN_META_RUNTIME`（socket 与 pid 目录）
-  - `KITTEN_META_SOCKET`（显式控制 socket 路径）
+  - `KITTEN_META_RUNTIME`（socket 与 pid 目录；`Paths.Ensure()` 校验其为非符号链接、属主为当前 UID 且权限 `0700`，以 `sudo` 运行时须使用独立目录或取消 `XDG_RUNTIME_DIR`）
+  - `KITTEN_META_SOCKET`（显式控制 socket 路径；`DaemonLock` 自动绑定为 `<socket>.daemon.lock`，支持同 runtime 多 socket 实例）
 - **控制指令联动位置**：新增或修改控制指令时，注意同步检查 `internal/ipc/protocol.go`、`internal/daemon`、`internal/controller/remote.go`、`internal/tui/backend.go` 及 `internal/tray/menu.go`。
 - **TUI 回归测试重点**：涉及页面布局、`footerHints`、弹窗或鼠标命中区域时，需同时兼容常规侧栏布局与窄屏 `compact` 模式，并检查 `internal/tui/render_test.go`、`toast_test.go`。

@@ -41,7 +41,7 @@ type Options struct {
 func Run(opts Options) error {
 	p := paths.Resolve()
 	if opts.Socket != "" {
-		p.Socket = opts.Socket
+		p = p.WithSocket(opts.Socket)
 		_ = os.Setenv("KITTEN_META_SOCKET", opts.Socket)
 	}
 	if err := p.Ensure(); err != nil {
@@ -50,13 +50,13 @@ func Run(opts Options) error {
 	if opts.Desktop {
 		return runDesktop(p, opts)
 	}
-	setupLogging(p, opts.Debug)
+	ignoredNoColor := false
 	if opts.NoColor {
 		_ = os.Setenv("NO_COLOR", "1")
 	} else {
 		if os.Getenv("NO_COLOR") != "" {
 			_ = os.Unsetenv("NO_COLOR")
-			log.Printf("已忽略环境中的 NO_COLOR（使用 --no-color 可关闭颜色）")
+			ignoredNoColor = true
 		}
 		if os.Getenv("CLICOLOR") == "0" {
 			_ = os.Unsetenv("CLICOLOR")
@@ -65,6 +65,9 @@ func Run(opts Options) error {
 
 	lock, err := acquireTUILock(p)
 	if err != nil {
+		if !paths.IsLockContention(err) {
+			return fmt.Errorf("获取 TUI 文件锁失败：%w", err)
+		}
 		// Another TUI owns the terminal UI. Wake it and optionally switch page.
 		if opts.Page != "" && ipc.WaitForServer(p.Socket) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -79,6 +82,16 @@ func Run(opts Options) error {
 		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 		_ = lock.Close()
 	}()
+	logWriter := setupLogging(p, opts.Debug)
+	if logWriter != nil {
+		defer func() {
+			log.SetOutput(os.Stderr)
+			_ = logWriter.Close()
+		}()
+	}
+	if ignoredNoColor {
+		log.Printf("已忽略环境中的 NO_COLOR（使用 --no-color 可关闭颜色）")
+	}
 
 	if err := ensureDaemon(p, opts); err != nil {
 		return err
@@ -193,18 +206,22 @@ func ensureDaemon(p paths.Paths, opts Options) error {
 	if bin == "" {
 		return fmt.Errorf("找不到 kitten-meta-daemon，请先运行 make build")
 	}
-	logFile, err := os.OpenFile(p.DaemonLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	bootLog, err := os.CreateTemp(p.Runtime, "daemon-boot-*.log")
 	if err != nil {
-		return fmt.Errorf("打开后台日志失败：%w", err)
+		return fmt.Errorf("创建后台启动日志失败：%w", err)
 	}
-	defer logFile.Close()
+	bootPath := bootLog.Name()
+	defer func() {
+		_ = bootLog.Close()
+		_ = os.Remove(bootPath)
+	}()
 	args := []string{"--socket", p.Socket}
 	if opts.NoTray {
 		args = append(args, "--no-tray")
 	}
 	cmd := exec.Command(bin, args...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	cmd.Stdout = bootLog
+	cmd.Stderr = bootLog
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -229,14 +246,22 @@ func ensureDaemon(p paths.Paths, opts Options) error {
 			if ipc.WaitForServer(p.Socket) {
 				return nil
 			}
-			return fmt.Errorf("后台服务启动失败：%v\n%s", err, tailFile(p.DaemonLog, 8))
+			detail := tailFile(bootPath, 8)
+			if detail == "" {
+				detail = tailFile(p.DaemonLog, 8)
+			}
+			return fmt.Errorf("后台服务启动失败：%v\n%s", err, detail)
 		case <-time.After(80 * time.Millisecond):
 		}
 	}
 	if ipc.WaitForServer(p.Socket) {
 		return nil
 	}
-	return fmt.Errorf("后台服务在 8 秒内未就绪\n%s", tailFile(p.DaemonLog, 8))
+	detail := tailFile(bootPath, 8)
+	if detail == "" {
+		detail = tailFile(p.DaemonLog, 8)
+	}
+	return fmt.Errorf("后台服务在 8 秒内未就绪\n%s", detail)
 }
 
 func findDaemonBinary() string {
@@ -260,18 +285,18 @@ func findDaemonBinary() string {
 	return ""
 }
 
-func setupLogging(p paths.Paths, debug bool) {
-	paths.RotateLog(p.TUILog, 2<<20)
-	f, err := os.OpenFile(p.TUILog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+func setupLogging(p paths.Paths, debug bool) *paths.RotatingWriter {
+	rw, err := paths.OpenRotatingWriter(p.TUILog, 2<<20)
 	if err != nil {
-		return
+		return nil
 	}
 	if debug {
-		log.SetOutput(io.MultiWriter(os.Stderr, f))
+		log.SetOutput(io.MultiWriter(os.Stderr, rw))
 	} else {
-		log.SetOutput(f)
+		log.SetOutput(rw)
 	}
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	return rw
 }
 
 func tailFile(path string, n int) string {

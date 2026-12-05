@@ -80,9 +80,9 @@
   - [internal/controller/controller.go](file:///home/cx/App/kitten-meta/internal/controller/controller.go) 使 `onCoreExit` 与 `SetSystemProxy` 均通过 `c.opMu` 串行化（`SetSystemProxy` 内部调用 `startLocked` 避免重入死锁），`onCoreExit` 在持锁后校验 `!c.shuttingDown && c.state == StateRunning && !c.core.Running()` 才会更新错误状态。
 - **验证**：`TestOnCoreExitIgnoresStoppedState` 与 `go test -race -count=1 ./...`。
 
-### 7. 关闭系统代理失败静默忽略（已修复）
+### 7. 关闭系统代理失败静默忽略（已修复，二轮补全 `SetSystemProxy(false)` 与 `Shutdown`）
 
-- **改动**：[internal/controller/controller.go](file:///home/cx/App/kitten-meta/internal/controller/controller.go) 提取统一辅助方法 `disableSystemProxy(notify bool) bool` 供 `stopLocked`、`Shutdown` 与 `onCoreExit` 调用：记录 `log.Printf`、必要时推送错误 `toast`，并通过 `IsEnabled` 回读真实代理状态赋值给 `c.proxyActive`，不再假定禁用必然成功。
+- **改动**：[internal/controller/controller.go](file:///home/cx/App/kitten-meta/internal/controller/controller.go) 提取统一辅助方法 `disableSystemProxy(notify bool) bool` 供 `stopLocked`、`Shutdown` 与 `onCoreExit` 调用：记录 `log.Printf`、必要时推送错误 `toast`，并通过 `IsEnabled` 回读真实代理状态赋值给 `c.proxyActive`；二轮复审中进一步补全了 `SetSystemProxy(false)` 与 `Shutdown` 的真实状态回读，失败时不再强制置 `false` 或提前清零设置偏好。
 
 ---
 
@@ -115,7 +115,7 @@
   - 新增 `toastExpireMsg` + `toastSeq` 定时到期清除，修复非概览/连接页 toast 残留约 15 秒的问题；同时保持 `restoreMouse` 扁平批处理不破坏鼠标恢复检测。
   - 切页 `SetLastPage` 改为 600ms 防抖，减少快速切页引起的频繁 `fsync`。
   - 外部编辑器退出时比对 `original` 原文，内容未修改时跳过保存与内核重启。
-- **日志轮转**：[paths.go](file:///home/cx/App/kitten-meta/internal/paths/paths.go) 提供共享 `RotateLog(path, 2<<20)`，在 `tui.log`、`daemon.log`、`tray.log` 打开前超过 2 MiB 时轮转为单备份 `.1`。
+- **日志轮转**：[paths.go](file:///home/cx/App/kitten-meta/internal/paths/paths.go) 一轮提供启动前单次 `RotateLog(path, 2<<20)`；二轮改为“先获取锁、再轮转打开”并引入 `RotatingWriter` 对 `daemon.log`、`tui.log` 与 `tray.log` 进行运行期持续有界轮转（单备份 `.1`）。
 
 ### 主动延后 / 保持不变项
 
@@ -134,3 +134,26 @@
   4. `go test -race -count=1 ./...`
   5. `go vet ./...`
   6. `make build`（`CGO_ENABLED=0` 产物 `bin/kitten-meta`、`bin/kitten-meta-daemon`、`bin/kitten-meta-tray` 构建成功）
+
+---
+
+## 复审跟进改进（对应 [review-fixes-2026-12-05.md](review-fixes-2026-12-05.md)）
+
+针对二轮复审提出的问题与边界缺口，已完成以下跟进修正与隔离回归测试：
+
+1. **高优先级全部解决**：
+   - **daemon 锁与 `--socket` 多实例作用域**：`Paths.DaemonLock` 改为绑定至 `p.Socket + ".daemon.lock"`，并提供 `Paths.WithSocket` 同步更新；`acquireDaemonLock` 与 `ipc.NewServer` 仅将 `EWOULDBLOCK`/`EAGAIN` 视为实例锁冲突，其他 `flock` 错误保留原始原因。
+   - **切页防抖回写旧页面**：每次 `Model.navigate` 无条件递增 `pageSaveSeq`，`saveLastPageMsg` 额外校验 `msg.page == m.currentPageID()`，防止快速往返切页写回旧 `LastPage`。
+   - **系统代理初始化竞态与关闭状态回读**：`syncInitialSystemProxy` 与 `SetSystemProxy`、`startLocked`、`stopLocked`、`Shutdown`、`onCoreExit` 共同受 `opMu` 与 `proxyOpGen` 代次保护；`SetSystemProxy(false)` / `Shutdown` 失败时回读实际 `IsEnabled` 状态。
+   - **锁与日志轮转顺序及运行期有界**：`daemon` 与 `TUI` 均改为先持锁再轮转打开 `RotatingWriter`；`ensureDaemon` 改用临时启动日志文件收集早期 stderr 错误并及时清理，不持有活跃 `daemon.log` inode；`trayManager` 改用 `RotatingWriter`，并将重启阶段 `startLocked` 失败纳入连续失败计数与 `onGiveUp`。
+   - **`CustomName` 旧格式索引迁移**：`LoadProfiles` 将 `Version < 2` 索引中的已有 `remote` 订阅迁移标记 `CustomName = true` 并升级索引版本为 `2`。
+2. **中优先级与配置净化补强**：
+   - `ProfileStore.Update`/`SaveContent` 在更新前 YAML 缺失且 `saveLocked` 失败时清理新建孤儿文件。
+   - `LoadSettings` 在 `Validate()` 失败时同样备份至 `.corrupt-*` 并恢复默认设置；`LoadProfiles` 索引损坏重建时将孤儿 `*.yaml` 移入 `profiles/corrupt-orphans-<时间戳>/` 并打印提示。
+   - `SystemProxy.disableEnv` 先检查当前 systemd 环境是否被手动改写（未改写才恢复/卸载），通过 `publishEnvChanges` 返回错误并在成功后才删除配置文件与备份。
+   - 新增 `NewEnvSystemProxy` 隔离后台异步探测，同时让 `Backend()`/`BackendLabel()` 非阻塞读取；`controller` 单元测试全面使用隔离构造器与临时目录脚本。
+   - `BuildRuntime` 清理所有 `external-*` 前缀控制器/UI/CORS/DoH 字段后再受控写回 `external-controller`。
+   - [README.md](file:///home/cx/App/kitten-meta/README.md) 与 [docs/development.md](file:///home/cx/App/kitten-meta/docs/development.md) 补充 `control.sock.daemon.lock` / `control.sock.lock`、`0700` UID 所有权说明（含 `sudo` 使用提示）并移除不存在的订阅按钮文案。
+3. **本轮全量验证（覆盖率变化）**：
+   - `internal/app`: `0.7% → 36.1%`、`internal/daemon`: `22.7% → 41.0%`、`internal/paths`: `50.0% → 66.0%`、`internal/config`: `72.2% → 73.8%`、`internal/controller`: `15.0% → 17.8%`、`internal/system`: `37.4% → 39.9%`、`internal/tui`: `54.6% → 55.1%`。
+   - `gofmt -l .`、`go mod tidy -diff`、`go test -count=1 ./...`、`go test -race -count=1 ./...`、`go vet ./...`、`make build` 均以退出码 `0` 通过。

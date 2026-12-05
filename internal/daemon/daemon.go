@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -51,18 +52,16 @@ type Daemon struct {
 func Run(opts Options) error {
 	p := paths.Resolve()
 	if opts.Socket != "" {
-		p.Socket = opts.Socket
+		p = p.WithSocket(opts.Socket)
 	}
 	if err := p.Ensure(); err != nil {
 		return err
 	}
 	_ = os.Setenv("KITTEN_META_SOCKET", p.Socket)
-	setupLogging(p, opts.Debug)
 
 	lock, err := acquireDaemonLock(p.DaemonLock)
 	if err != nil {
 		if errors.Is(err, errDaemonLocked) {
-			log.Printf("后台服务已在运行，忽略本次启动")
 			return nil
 		}
 		return err
@@ -72,8 +71,14 @@ func Run(opts Options) error {
 	if ipc.WaitForServer(p.Socket) {
 		// Autostart entries and desktop "open" actions may race with an
 		// already-running daemon; that is a successful no-op, not an error.
-		log.Printf("后台服务已在运行，忽略本次启动")
 		return nil
+	}
+	logWriter := setupLogging(p, opts.Debug)
+	if logWriter != nil {
+		defer func() {
+			log.SetOutput(os.Stderr)
+			_ = logWriter.Close()
+		}()
 	}
 	settings, err := config.LoadSettings(p.Settings)
 	if err != nil {
@@ -160,13 +165,19 @@ func Run(opts Options) error {
 var errDaemonLocked = errors.New("daemon already locked")
 
 func acquireDaemonLock(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
-		return nil, errDaemonLocked
+		if paths.IsLockContention(err) {
+			return nil, fmt.Errorf("%w: %v", errDaemonLocked, err)
+		}
+		return nil, fmt.Errorf("获取后台服务锁失败：%w", err)
 	}
 	_ = f.Truncate(0)
 	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
@@ -181,18 +192,18 @@ func releaseDaemonLock(f *os.File) {
 	_ = f.Close()
 }
 
-func setupLogging(p paths.Paths, debug bool) {
-	paths.RotateLog(p.DaemonLog, 2<<20)
-	f, err := os.OpenFile(p.DaemonLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+func setupLogging(p paths.Paths, debug bool) *paths.RotatingWriter {
+	rw, err := paths.OpenRotatingWriter(p.DaemonLog, 2<<20)
 	if err != nil {
-		return
+		return nil
 	}
 	if debug {
-		log.SetOutput(io.MultiWriter(os.Stderr, f))
+		log.SetOutput(io.MultiWriter(os.Stderr, rw))
 	} else {
-		log.SetOutput(f)
+		log.SetOutput(rw)
 	}
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	return rw
 }
 
 // Shutdown stops the core (per setting), the tray and the server.

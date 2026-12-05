@@ -12,6 +12,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/cx/kitten-meta/internal/paths"
 )
 
 type serverClient struct {
@@ -60,7 +62,10 @@ func NewServer(path string, handler Handler) (*Server, error) {
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = lockFile.Close()
-		return nil, fmt.Errorf("已有 Kitten Meta 实例在运行")
+		if paths.IsLockContention(err) {
+			return nil, fmt.Errorf("已有 Kitten Meta 实例在运行")
+		}
+		return nil, fmt.Errorf("获取控制 socket 锁失败：%w", err)
 	}
 	if conn, err := net.DialTimeout("unix", path, 300*time.Millisecond); err == nil {
 		_ = conn.Close()

@@ -75,6 +75,7 @@ type Controller struct {
 	coreInstalled bool
 	netAdmin      bool
 	proxyActive   bool
+	proxyOpGen    uint64
 
 	events       chan Event
 	loopCancel   context.CancelFunc
@@ -110,16 +111,28 @@ func New(p paths.Paths, settings *config.SettingsStore, profiles *config.Profile
 }
 
 func (c *Controller) syncInitialSystemProxy() {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.mu.RLock()
+	if c.shuttingDown || c.proxyOpGen != 0 {
+		c.mu.RUnlock()
+		return
+	}
+	c.mu.RUnlock()
+
 	s := c.settings.Snapshot()
+	prevBackend := c.systemProxy.Backend()
 	active := c.systemProxy.IsEnabled(s.MixedPort)
+
 	c.mu.Lock()
-	if c.shuttingDown {
+	if c.shuttingDown || c.proxyOpGen != 0 {
 		c.mu.Unlock()
 		return
 	}
-	changed := c.proxyActive != active
+	changed := c.proxyActive != active || c.systemProxy.Backend() != prevBackend
 	c.proxyActive = active
 	c.mu.Unlock()
+
 	if active && !s.SystemProxyPreference {
 		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true })
 		changed = true
@@ -467,12 +480,14 @@ func (c *Controller) startLocked(ctx context.Context) error {
 		if _, err := c.systemProxy.Apply(s.MixedPort); err != nil {
 			_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
 			c.mu.Lock()
+			c.proxyOpGen++
 			c.proxyActive = false
 			c.mu.Unlock()
 			c.toast("error", "恢复系统代理失败："+err.Error())
 			c.emit(EventSettings, c.Settings())
 		} else {
 			c.mu.Lock()
+			c.proxyOpGen++
 			c.proxyActive = true
 			c.mu.Unlock()
 			c.emit(EventSettings, c.Settings())
@@ -525,6 +540,7 @@ func (c *Controller) stopLocked() {
 	c.core.Stop()
 	proxyActive := c.disableSystemProxy(true)
 	c.mu.Lock()
+	c.proxyOpGen++
 	c.proxyActive = proxyActive
 	c.state = StateStopped
 	c.lastErr = ""
@@ -580,14 +596,15 @@ func (c *Controller) Shutdown(ctx context.Context) {
 		c.loopCancel()
 	}
 	c.stopStreams()
-	c.disableSystemProxy(false)
+	proxyActive := c.disableSystemProxy(false)
 	if c.settings.Snapshot().StopCoreOnQuit {
 		c.core.Stop()
 	}
 	c.mu.Lock()
+	c.proxyOpGen++
 	c.state = StateStopped
 	c.startedAt = time.Time{}
-	c.proxyActive = false
+	c.proxyActive = proxyActive
 	c.mu.Unlock()
 	c.emit(EventState, c.Snapshot())
 }
@@ -638,6 +655,7 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 		if err != nil {
 			_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
 			c.mu.Lock()
+			c.proxyOpGen++
 			c.proxyActive = false
 			c.mu.Unlock()
 			c.emit(EventSettings, c.Settings())
@@ -646,19 +664,29 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 		}
 		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true })
 		c.mu.Lock()
+		c.proxyOpGen++
 		c.proxyActive = true
 		c.mu.Unlock()
 	} else {
 		_, err := c.systemProxy.Disable()
-		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
-		c.mu.Lock()
-		c.proxyActive = false
-		c.mu.Unlock()
 		if err != nil {
-			c.emit(EventSettings, c.Settings())
+			active := c.systemProxy.IsEnabled(s.MixedPort)
+			c.mu.Lock()
+			c.proxyOpGen++
+			c.proxyActive = active
+			c.mu.Unlock()
+			if !active {
+				_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
+				c.emit(EventSettings, c.Settings())
+			}
 			c.emit(EventState, c.Snapshot())
 			return actionErr("%s", err)
 		}
+		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
+		c.mu.Lock()
+		c.proxyOpGen++
+		c.proxyActive = false
+		c.mu.Unlock()
 	}
 	c.emit(EventSettings, c.Settings())
 	c.emit(EventState, c.Snapshot())
@@ -858,6 +886,7 @@ func (c *Controller) onCoreExit(code int, err error) {
 		msg += "\n" + tail
 	}
 	c.mu.Lock()
+	c.proxyOpGen++
 	c.state = StateError
 	c.lastErr = msg
 	c.startedAt = time.Time{}

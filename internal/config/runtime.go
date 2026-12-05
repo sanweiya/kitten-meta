@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/cx/kitten-meta/internal/atomicfile"
 	"gopkg.in/yaml.v3"
@@ -17,7 +18,7 @@ func BuildRuntime(profile map[string]any, s Settings) (map[string]any, error) {
 	}
 	cfg := deepCopyMap(profile)
 	// Strip untrusted inbound, controller, and auth fields that remote
-	// subscriptions could otherwise use to expose extra listening ports.
+	// subscriptions could otherwise use to expose extra listening ports or CORS.
 	for _, key := range []string{
 		"port",
 		"socks-port",
@@ -27,15 +28,13 @@ func BuildRuntime(profile map[string]any, s Settings) (map[string]any, error) {
 		"inbounds",
 		"authentication",
 		"skip-auth-prefixes",
-		"external-ui",
-		"external-ui-name",
-		"external-ui-url",
-		"external-controller-tls",
-		"external-controller-unix",
-		"external-controller-pipe",
-		"external-doh-server",
 	} {
 		delete(cfg, key)
+	}
+	for key := range cfg {
+		if strings.HasPrefix(key, "external-") {
+			delete(cfg, key)
+		}
 	}
 	cfg["mixed-port"] = s.MixedPort
 	cfg["allow-lan"] = s.AllowLAN

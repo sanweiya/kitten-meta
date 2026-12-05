@@ -111,3 +111,22 @@ func TestLoadSettingsRecoversCorruptJSON(t *testing.T) {
 		t.Fatalf("expected corrupt backup file, got %v %v", backups, err)
 	}
 }
+
+func TestLoadSettingsRecoversInvalidValues(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(path, []byte(`{"mixed_port": 80, "api_port": 80}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadSettings(path)
+	if err != nil {
+		t.Fatalf("expected recovery for invalid settings, got %v", err)
+	}
+	if st.Snapshot().MixedPort != 7900 || st.Snapshot().APIPort != 19098 {
+		t.Fatalf("expected default ports, got %+v", st.Snapshot())
+	}
+	backups, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected backup for invalid settings, got %v %v", backups, err)
+	}
+}

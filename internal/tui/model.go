@@ -251,8 +251,8 @@ func (m *Model) navigate(page Page, push bool) tea.Cmd {
 	if cmd := m.enterPageCmd(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
+	m.pageSaveSeq++
 	if m.ctrl != nil && id != m.settings.LastPage {
-		m.pageSaveSeq++
 		seq := m.pageSaveSeq
 		cmds = append(cmds, tea.Tick(600*time.Millisecond, func(time.Time) tea.Msg {
 			return saveLastPageMsg{seq: seq, page: id}

@@ -29,7 +29,7 @@ type trayManager struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	done     chan struct{}
-	logf     *os.File
+	logw     *paths.RotatingWriter
 	stopping bool
 	failures int
 }
@@ -50,11 +50,9 @@ func (t *trayManager) startLocked() error {
 	if bin == "" {
 		return fmt.Errorf("找不到 kitten-meta-tray，可运行 make build")
 	}
-	if t.logf == nil {
-		paths.RotateLog(t.paths.TrayLog, 2<<20)
-		f, err := os.OpenFile(t.paths.TrayLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err == nil {
-			t.logf = f
+	if t.logw == nil {
+		if rw, err := paths.OpenRotatingWriter(t.paths.TrayLog, 2<<20); err == nil {
+			t.logw = rw
 		}
 	}
 	cmd := exec.Command(bin,
@@ -62,9 +60,9 @@ func (t *trayManager) startLocked() error {
 		"--parent-pid", strconv.Itoa(os.Getpid()),
 		"--exit-on-disconnect=true",
 	)
-	if t.logf != nil {
-		cmd.Stdout = t.logf
-		cmd.Stderr = t.logf
+	if t.logw != nil {
+		cmd.Stdout = t.logw
+		cmd.Stderr = t.logw
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -114,14 +112,14 @@ func (t *trayManager) watch(cmd *exec.Cmd, done chan struct{}, startedAt time.Ti
 		t.failures++
 	}
 	failures := t.failures
-	logf := t.logf
+	logw := t.logw
 	onGiveUp := t.onGiveUp
 	t.mu.Unlock()
 
 	if failures >= maxFailures {
 		err := fmt.Errorf("托盘连续 %d 次快速退出（%v）", failures, waitErr)
-		if logf != nil {
-			fmt.Fprintf(logf, "%v，停止自动重试\n", err)
+		if logw != nil {
+			fmt.Fprintf(logw, "%v，停止自动重试\n", err)
 		}
 		if onGiveUp != nil {
 			onGiveUp(err)
@@ -129,22 +127,45 @@ func (t *trayManager) watch(cmd *exec.Cmd, done chan struct{}, startedAt time.Ti
 		return
 	}
 
-	shift := max(0, failures-1)
-	if shift > 3 {
-		shift = 3
-	}
-	delay := baseBackoff << shift
-	// Wait with backoff before respawning so a slow SNI watcher at login has
-	// time to initialize without looping infinitely when SNI is unavailable.
-	time.Sleep(delay)
+	for {
+		shift := max(0, failures-1)
+		if shift > 3 {
+			shift = 3
+		}
+		delay := baseBackoff << shift
+		// Wait with backoff before respawning so a slow SNI watcher at login has
+		// time to initialize without looping infinitely when SNI is unavailable.
+		time.Sleep(delay)
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.stopping {
-		return
-	}
-	if err := t.startLocked(); err != nil && t.logf != nil {
-		fmt.Fprintf(t.logf, "重启托盘失败：%v\n", err)
+		t.mu.Lock()
+		if t.stopping {
+			t.mu.Unlock()
+			return
+		}
+		err := t.startLocked()
+		if err == nil {
+			t.mu.Unlock()
+			return
+		}
+		t.failures++
+		failures = t.failures
+		logw = t.logw
+		onGiveUp = t.onGiveUp
+		t.mu.Unlock()
+
+		if logw != nil {
+			fmt.Fprintf(logw, "重启托盘失败：%v\n", err)
+		}
+		if failures >= maxFailures {
+			giveUpErr := fmt.Errorf("托盘连续 %d 次重启失败（%v）", failures, err)
+			if logw != nil {
+				fmt.Fprintf(logw, "%v，停止自动重试\n", giveUpErr)
+			}
+			if onGiveUp != nil {
+				onGiveUp(giveUpErr)
+			}
+			return
+		}
 	}
 }
 
@@ -156,21 +177,26 @@ func (t *trayManager) Stop() {
 	t.cmd = nil
 	t.done = nil
 	t.mu.Unlock()
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			_ = cmd.Process.Kill()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		if done != nil {
 			select {
 			case <-done:
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				select {
+				case <-done:
+				case <-time.After(time.Second):
+				}
 			}
 		}
 	}
+	t.mu.Lock()
+	if t.logw != nil && t.cmd == nil {
+		_ = t.logw.Close()
+		t.logw = nil
+	}
+	t.mu.Unlock()
 }
 
 func (t *trayManager) Running() bool {

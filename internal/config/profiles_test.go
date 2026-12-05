@@ -280,3 +280,100 @@ func TestProfileStoreNormalizesBase64AndProtectsRenameOnUpdate(t *testing.T) {
 		t.Fatalf("SaveContent did not decode base64: %q", saved)
 	}
 }
+
+func TestLoadProfilesMigratesLegacyCustomName(t *testing.T) {
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Profile-Title", "UpstreamTitle")
+		_, _ = w.Write([]byte(testProfile))
+	}))
+	defer srv.Close()
+
+	id := "legacy123"
+	if err := os.WriteFile(filepath.Join(profDir, id+".yaml"), []byte(testProfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(dir, "profiles.json")
+	legacyIdx := `{"version":1,"current":"legacy123","items":[{"id":"legacy123","name":"旧手动命名","kind":"remote","url":"` + srv.URL + `","created_at":1,"updated_at":1,"order":0}]}`
+	if err := os.WriteFile(idxPath, []byte(legacyIdx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := LoadProfiles(idxPath, profDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := store.Update(id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "旧手动命名" || !updated.CustomName {
+		t.Fatalf("legacy user rename was overwritten on Update: %+v", updated)
+	}
+}
+
+func TestLoadProfilesQuarantinesOrphansOnCorruptIndex(t *testing.T) {
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, "orphan.yaml"), []byte(testProfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx := filepath.Join(dir, "profiles.json")
+	if err := os.WriteFile(idx, []byte("{bad-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadProfiles(idx, profDir)
+	if err != nil {
+		t.Fatalf("expected recovery, got %v", err)
+	}
+	if len(store.All()) != 1 {
+		t.Fatalf("expected clean sample profile only, got %d", len(store.All()))
+	}
+	if _, err := os.Stat(filepath.Join(profDir, "orphan.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("orphan.yaml was not moved to quarantine dir, err=%v", err)
+	}
+	quarantines, err := filepath.Glob(filepath.Join(profDir, "corrupt-orphans-*", "orphan.yaml"))
+	if err != nil || len(quarantines) != 1 {
+		t.Fatalf("expected quarantined orphan.yaml, got %v %v", quarantines, err)
+	}
+}
+
+func TestSaveContentRollbackDeletesNewFileWhenPreviouslyMissing(t *testing.T) {
+	dir := t.TempDir()
+	idx := filepath.Join(dir, "profiles.json")
+	profDir := filepath.Join(dir, "profiles")
+	store, err := LoadProfiles(idx, profDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.AddManual("missing-yaml", testProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yamlPath, err := store.Path(p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(yamlPath); err != nil {
+		t.Fatal(err)
+	}
+	// Make parent directory read-only so atomicfile.WriteFile for index fails.
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }()
+
+	if err := store.SaveContent(p.ID, testProfile); err == nil {
+		t.Skip("current user bypassed directory write permissions")
+	}
+	if _, err := os.Stat(yamlPath); !os.IsNotExist(err) {
+		t.Fatalf("expected missing YAML rollback to remove newly created file, stat err=%v", err)
+	}
+}

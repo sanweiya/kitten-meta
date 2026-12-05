@@ -2,11 +2,13 @@
 package paths
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 )
 
@@ -79,9 +81,29 @@ func Resolve() Paths {
 		TUILog:     filepath.Join(data, "logs", "tui.log"),
 		TUILock:    filepath.Join(runtime, "tui.lock"),
 		DaemonPID:  filepath.Join(runtime, "daemon.pid"),
-		DaemonLock: filepath.Join(runtime, "daemon.lock"),
+		DaemonLock: daemonLockForSocket(socket),
 	}
 	return p
+}
+
+// WithSocket returns a copy of p bound to socket and its matching daemon lock.
+func (p Paths) WithSocket(socket string) Paths {
+	if socket == "" {
+		return p
+	}
+	p.Socket = socket
+	p.DaemonLock = daemonLockForSocket(socket)
+	return p
+}
+
+func daemonLockForSocket(socket string) string {
+	return socket + ".daemon.lock"
+}
+
+// IsLockContention reports whether an flock error indicates the lock is
+// currently held by another process rather than an I/O or filesystem failure.
+func IsLockContention(err error) bool {
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
 }
 
 // Ensure creates every directory the application writes to.
@@ -110,7 +132,7 @@ func ensurePrivateDir(dir string) error {
 		return fmt.Errorf("运行时目录类型无效")
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) {
-		return fmt.Errorf("运行时目录所有者与当前用户不匹配")
+		return fmt.Errorf("运行时目录 %s 所有者（uid=%d）与当前用户（uid=%d）不匹配；如以 sudo 运行请指定独立 KITTEN_META_RUNTIME 或取消 XDG_RUNTIME_DIR", dir, st.Uid, os.Getuid())
 	}
 	return os.Chmod(dir, 0o700)
 }
@@ -126,6 +148,73 @@ func RotateLog(path string, maxBytes int64) {
 		return
 	}
 	_ = os.Rename(path, path+".1")
+}
+
+// RotatingWriter is a size-bounded log file writer that keeps at most one .1
+// rotated backup across long-lived daemon, tray, and TUI sessions.
+type RotatingWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	file     *os.File
+	size     int64
+}
+
+// OpenRotatingWriter rotates path if already oversized and opens it for append.
+func OpenRotatingWriter(path string, maxBytes int64) (*RotatingWriter, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	RotateLog(path, maxBytes)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	var size int64
+	if st, err := f.Stat(); err == nil {
+		size = st.Size()
+	}
+	return &RotatingWriter{
+		path:     path,
+		maxBytes: maxBytes,
+		file:     f,
+		size:     size,
+	}, nil
+}
+
+// Write implements io.Writer, rotating to path.1 once maxBytes is exceeded.
+func (w *RotatingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return 0, os.ErrClosed
+	}
+	if w.maxBytes > 0 && w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
+		_ = w.file.Close()
+		w.file = nil
+		_ = os.Rename(w.path, w.path+".1")
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		w.file = f
+		w.size = 0
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+// Close closes the underlying file.
+func (w *RotatingWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
 }
 
 // CoreCandidates returns mihomo locations in preference order.

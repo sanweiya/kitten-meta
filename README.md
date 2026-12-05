@@ -145,7 +145,7 @@ kitten-meta
 | 点击概览 / 代理页 `[规则] [全局] [直连]` | 直接切换代理模式 |
 | 点击概览状态区域 / 快捷开关 | 启动/停止内核；切换系统代理、TUN、允许局域网、开机启动 |
 | 点击列表行 | 选中条目；再次点击执行对应操作（切换配置、选择节点、编辑设置） |
-| 点击订阅操作按钮 | `更新` / `编辑配置` / `重命名` / `↑ 上移` / `↓ 下移` / `自动更新` / `导出` / `删除` / `+ 新增配置` |
+| 点击订阅操作按钮 | `更新` / `编辑配置` / `重命名` / `↑ 上移` / `↓ 下移` / `删除` / `+ 新增配置` |
 | 鼠标滚轮 | 上下滚动列表、设置或日志 |
 | 点击弹窗按钮 / 弹窗外部 | 执行选项或关闭帮助/模式选择弹窗 |
 
@@ -209,8 +209,10 @@ kitten-meta
 ├── settings.json       # 应用设置（0600）
 └── profiles.json       # 订阅索引（0600）
 
-$XDG_RUNTIME_DIR/kitten-meta/   # 若未设置则回退到 /tmp/kitten-meta-<uid>
-├── control.sock        # 后台服务 Unix socket
+$XDG_RUNTIME_DIR/kitten-meta/   # 若未设置则回退到 /tmp/kitten-meta-<uid>（0700，属主须为当前 UID）
+├── control.sock        # 后台服务 Unix socket（可用 --socket / KITTEN_META_SOCKET 指定）
+├── control.sock.daemon.lock  # 后台服务按 socket 隔离的实例锁
+├── control.sock.lock   # IPC server 并发锁
 ├── tui.lock            # TUI 单实例文件锁
 ├── daemon.pid          # 后台服务 PID
 ├── config.yaml         # 生成的运行时 mihomo 配置（0600）
@@ -252,6 +254,7 @@ make integration MIHOMO=/path/to/mihomo
 - **TUN 无法开启**：执行 `getcap ~/.local/share/kitten-meta/bin/mihomo` 检查是否包含 `cap_net_admin` 与 `cap_net_raw`；无 `pkexec` 时可手动执行 `sudo setcap cap_net_admin,cap_net_raw+ep ~/.local/share/kitten-meta/bin/mihomo`。
 - **端口冲突**：可在「设置」页调整「混合代理端口」与「控制器端口」，或用 `ss -ltnp` 排查端口占用。
 - **没有颜色**：默认忽略 `NO_COLOR`，若仍单色请确认终端支持 256/TrueColor（如 `TERM=xterm-256color`、`COLORTERM=truecolor`）。
+- **运行时目录所有者不匹配**：`Runtime` 目录强制要求 `0700` 且属主为当前 UID；以 `sudo` 运行 daemon 时请设置独立的 `KITTEN_META_RUNTIME` 或 `unset XDG_RUNTIME_DIR`（默认回退到 `/tmp/kitten-meta-0`）。
 
 ---
 
