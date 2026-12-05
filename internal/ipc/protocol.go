@@ -48,6 +48,10 @@ type State struct {
 	Memory          int64         `json:"memory"`
 	Version         string        `json:"version"`
 	Page            string        `json:"page"`
+	CurrentGroup    string        `json:"current_group,omitempty"`
+	CurrentNode     string        `json:"current_node,omitempty"`
+	ProxyGroup      string        `json:"proxy_group,omitempty"`
+	ProxyNodes      []string      `json:"proxy_nodes,omitempty"`
 	Profiles        []ProfileLite `json:"profiles,omitempty"`
 	UpdatedAt       int64         `json:"updated_at"`
 }
@@ -80,10 +84,12 @@ const (
 	CmdSetLAN         = "set-lan"
 	CmdSelectProfile  = "select-profile"
 	CmdUpdateProfile  = "update-profile"
+	CmdMoveProfile    = "move-profile"
 	CmdQuit           = "quit"
 	CmdQuitTray       = "quit-tray"
 	CmdRefresh        = "refresh"
 	CmdPage           = "page"
+	CmdSelectProxy    = "select-proxy"
 )
 
 // Reply names.
@@ -103,11 +109,21 @@ func (s State) Equal(other State) bool {
 		s.Mode != other.Mode || s.SystemProxy != other.SystemProxy || s.SystemProxyPref != other.SystemProxyPref ||
 		s.TUN != other.TUN || s.AllowLAN != other.AllowLAN || s.Autostart != other.Autostart || s.IPv6 != other.IPv6 ||
 		s.ProfileID != other.ProfileID || s.ProfileName != other.ProfileName ||
+		s.CurrentGroup != other.CurrentGroup || s.CurrentNode != other.CurrentNode ||
+		s.ProxyGroup != other.ProxyGroup ||
 		s.SpeedUp != other.SpeedUp || s.SpeedDown != other.SpeedDown ||
 		s.UpTotal != other.UpTotal || s.DownTotal != other.DownTotal ||
 		s.Connections != other.Connections || s.Memory != other.Memory ||
 		s.Version != other.Version || s.Page != other.Page {
 		return false
+	}
+	if len(s.ProxyNodes) != len(other.ProxyNodes) {
+		return false
+	}
+	for i := range s.ProxyNodes {
+		if s.ProxyNodes[i] != other.ProxyNodes[i] {
+			return false
+		}
 	}
 	if len(s.Profiles) != len(other.Profiles) {
 		return false

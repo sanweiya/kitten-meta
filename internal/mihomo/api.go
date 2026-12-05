@@ -43,8 +43,8 @@ func NewClient(port int, secret string) *Client {
 		Proxy:                 nil,
 		DialContext:           (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   8,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 	}
@@ -59,7 +59,7 @@ func NewClient(port int, secret string) *Client {
 // BaseURL is the controller root URL.
 func (c *Client) BaseURL() string { return fmt.Sprintf("http://%s:%d", c.host, c.port) }
 
-func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any, timeout time.Duration) ([]byte, error) {
+func (c *Client) doRequest(ctx context.Context, method, path string, query url.Values, body any, timeout time.Duration) (*http.Response, context.CancelFunc, error) {
 	u := c.BaseURL() + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
@@ -68,7 +68,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return nil, func() {}, err
 		}
 		reader = bytes.NewReader(data)
 	}
@@ -77,10 +77,10 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	if timeout > 0 {
 		reqCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
-	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, u, reader)
 	if err != nil {
-		return nil, err
+		cancel()
+		return nil, func() {}, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "KittenMeta/0.1")
@@ -92,54 +92,83 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, &APIError{Message: "无法连接 mihomo 控制器：" + friendlyTransport(err)}
+		cancel()
+		return nil, func() {}, &APIError{Message: "无法连接 mihomo 控制器：" + friendlyTransport(err)}
 	}
+	return resp, cancel, nil
+}
+
+func readAPIError(resp *http.Response) error {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return &APIError{Message: "读取控制器响应失败：" + err.Error(), Status: resp.StatusCode}
+	}
+	msg := strings.TrimSpace(string(data))
+	var payload map[string]any
+	if json.Unmarshal(data, &payload) == nil {
+		if s, ok := payload["message"].(string); ok && s != "" {
+			msg = s
+		}
+	}
+	if len(msg) > 300 {
+		msg = msg[:300]
+	}
+	if msg == "" {
+		msg = http.StatusText(resp.StatusCode)
+	}
+	return &APIError{Message: msg, Status: resp.StatusCode}
+}
+
+func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any, timeout time.Duration) ([]byte, error) {
+	resp, cancel, err := c.doRequest(ctx, method, path, query, body, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
 	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, readAPIError(resp)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return nil, &APIError{Message: "读取控制器响应失败：" + err.Error()}
 	}
-	if resp.StatusCode >= 400 {
-		msg := strings.TrimSpace(string(data))
-		var payload map[string]any
-		if json.Unmarshal(data, &payload) == nil {
-			if s, ok := payload["message"].(string); ok && s != "" {
-				msg = s
-			}
-		}
-		if len(msg) > 300 {
-			msg = msg[:300]
-		}
-		if msg == "" {
-			msg = http.StatusText(resp.StatusCode)
-		}
-		return nil, &APIError{Message: msg, Status: resp.StatusCode}
-	}
 	return data, nil
+}
+
+func (c *Client) doDecode(ctx context.Context, method, path string, query url.Values, body any, timeout time.Duration, out any, invalidMsg string) error {
+	resp, cancel, err := c.doRequest(ctx, method, path, query, body, timeout)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return readAPIError(resp)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out); err != nil {
+		if invalidMsg != "" {
+			return &APIError{Message: invalidMsg}
+		}
+		return &APIError{Message: "读取控制器响应失败：" + err.Error()}
+	}
+	return nil
 }
 
 // Version returns the controller version payload.
 func (c *Client) Version(ctx context.Context) (map[string]any, error) {
-	data, err := c.do(ctx, http.MethodGet, "/version", nil, nil, 3*time.Second)
-	if err != nil {
-		return nil, err
-	}
 	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, &APIError{Message: "控制器返回了无效的版本数据"}
+	if err := c.doDecode(ctx, http.MethodGet, "/version", nil, nil, 3*time.Second, &out, "控制器返回了无效的版本数据"); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
 // Configs returns the running configuration.
 func (c *Client) Configs(ctx context.Context) (map[string]any, error) {
-	data, err := c.do(ctx, http.MethodGet, "/configs", nil, nil, 0)
-	if err != nil {
-		return nil, err
-	}
 	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, &APIError{Message: "控制器返回了无效的配置数据"}
+	if err := c.doDecode(ctx, http.MethodGet, "/configs", nil, nil, 0, &out, "控制器返回了无效的配置数据"); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -157,15 +186,11 @@ func (c *Client) SetMode(ctx context.Context, mode string) error {
 
 // Proxies returns the proxy table keyed by name.
 func (c *Client) Proxies(ctx context.Context) (map[string]Proxy, error) {
-	data, err := c.do(ctx, http.MethodGet, "/proxies", nil, nil, 0)
-	if err != nil {
-		return nil, err
-	}
 	var payload struct {
 		Proxies map[string]Proxy `json:"proxies"`
 	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, &APIError{Message: "控制器返回了无效的代理数据"}
+	if err := c.doDecode(ctx, http.MethodGet, "/proxies", nil, nil, 0, &payload, "控制器返回了无效的代理数据"); err != nil {
+		return nil, err
 	}
 	if payload.Proxies == nil {
 		payload.Proxies = map[string]Proxy{}
@@ -234,13 +259,9 @@ func (c *Client) Healthcheck(ctx context.Context, name string) error {
 
 // Connections returns the live connection table and totals.
 func (c *Client) Connections(ctx context.Context) (*Connections, error) {
-	data, err := c.do(ctx, http.MethodGet, "/connections", nil, nil, 0)
-	if err != nil {
-		return nil, err
-	}
 	var out Connections
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, &APIError{Message: "控制器返回了无效的连接数据"}
+	if err := c.doDecode(ctx, http.MethodGet, "/connections", nil, nil, 0, &out, "控制器返回了无效的连接数据"); err != nil {
+		return nil, err
 	}
 	return &out, nil
 }
@@ -259,30 +280,22 @@ func (c *Client) CloseAllConnections(ctx context.Context) error {
 
 // Rules returns the active rule list.
 func (c *Client) Rules(ctx context.Context) ([]Rule, error) {
-	data, err := c.do(ctx, http.MethodGet, "/rules", nil, nil, 0)
-	if err != nil {
-		return nil, err
-	}
 	var payload struct {
 		Rules []Rule `json:"rules"`
 	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, &APIError{Message: "控制器返回了无效的规则数据"}
+	if err := c.doDecode(ctx, http.MethodGet, "/rules", nil, nil, 0, &payload, "控制器返回了无效的规则数据"); err != nil {
+		return nil, err
 	}
 	return payload.Rules, nil
 }
 
 // ProxyProviders returns provider state.
 func (c *Client) ProxyProviders(ctx context.Context) (map[string]any, error) {
-	data, err := c.do(ctx, http.MethodGet, "/providers/proxies", nil, nil, 0)
-	if err != nil {
-		return nil, err
-	}
 	var payload struct {
 		Providers map[string]any `json:"providers"`
 	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, &APIError{Message: "控制器返回了无效的代理提供者数据"}
+	if err := c.doDecode(ctx, http.MethodGet, "/providers/proxies", nil, nil, 0, &payload, "控制器返回了无效的代理提供者数据"); err != nil {
+		return nil, err
 	}
 	return payload.Providers, nil
 }

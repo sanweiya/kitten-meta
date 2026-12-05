@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,5 +129,40 @@ func TestStartWithRealMihomo(t *testing.T) {
 	}
 	if _, err := os.Stat(p.RunConfig); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLogTailLargeFileAndEnvGOGC(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "core.log")
+	var b strings.Builder
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&b, "line-%04d %s\n", i, strings.Repeat("x", 64))
+	}
+	if err := os.WriteFile(logPath, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := config.LoadSettings(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(paths.Paths{Data: dir, CoreLog: logPath}, st)
+	tail := m.LogTail(3)
+	lines := strings.Split(tail, "\n")
+	if len(lines) != 3 || !strings.HasPrefix(lines[0], "line-1997 ") || !strings.HasPrefix(lines[2], "line-1999 ") {
+		t.Fatalf("unexpected tail: %q", tail)
+	}
+
+	t.Setenv("GOGC", "")
+	os.Unsetenv("GOGC")
+	found := false
+	for _, kv := range m.env() {
+		if kv == "GOGC=50" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected GOGC=50 in m.env() when unset")
 	}
 }

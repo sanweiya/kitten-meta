@@ -186,6 +186,16 @@ func (c *Controller) RenameProfile(id, name string) error {
 	return nil
 }
 
+// MoveProfile shifts a profile up (delta < 0) or down (delta > 0).
+func (c *Controller) MoveProfile(id string, delta int) error {
+	if err := c.profiles.Move(id, delta); err != nil {
+		return err
+	}
+	c.emit(EventProfiles, c.Profiles())
+	c.emit(EventState, c.Snapshot())
+	return nil
+}
+
 // SetProfileAutoUpdate toggles a subscription's auto update flag.
 func (c *Controller) SetProfileAutoUpdate(id string, enabled bool) error {
 	if err := c.profiles.SetAutoUpdate(id, enabled); err != nil {

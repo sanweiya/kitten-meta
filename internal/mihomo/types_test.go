@@ -25,6 +25,10 @@ func TestProxyAndConnectionHelpers(t *testing.T) {
 	if p.Delay() != 120 || !p.IsGroup() {
 		t.Fatalf("proxy helpers: delay=%d group=%v", p.Delay(), p.IsGroup())
 	}
+	timedOut := Proxy{Name: "t", History: []HistoryPoint{{Delay: 80}, {Delay: 0}}}
+	if timedOut.Delay() != 0 {
+		t.Fatalf("latest timeout must return 0, got %d", timedOut.Delay())
+	}
 	c := Connection{
 		Metadata: ConnectionMetadata{Host: "example.com", DestinationPort: "443"},
 		Chains:   []string{"node", "DIRECT"},

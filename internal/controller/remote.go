@@ -430,6 +430,11 @@ func (r *Remote) RenameProfile(id, name string) error {
 	return r.call(nil, "rename-profile", map[string]any{"id": id, "name": name}, nil)
 }
 
+// MoveProfile shifts a profile up (delta < 0) or down (delta > 0).
+func (r *Remote) MoveProfile(id string, delta int) error {
+	return r.call(nil, "move-profile", map[string]any{"id": id, "delta": delta}, nil)
+}
+
 // ExportProfile exports a profile.
 func (r *Remote) ExportProfile(id, destination string) error {
 	return r.call(nil, "export-profile", map[string]any{"id": id, "path": destination}, nil)

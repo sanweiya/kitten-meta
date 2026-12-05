@@ -137,3 +137,68 @@ func TestRemoteProfileDownloadAndUpdate(t *testing.T) {
 		t.Fatalf("updated content mismatch")
 	}
 }
+
+func TestProfileMoveOrder(t *testing.T) {
+	dir := t.TempDir()
+	idxPath := filepath.Join(dir, "profiles.json")
+	profDir := filepath.Join(dir, "profiles")
+	store, err := LoadProfiles(idxPath, profDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, err := store.AddManual("配置A", testProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := store.AddManual("配置B", testProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3, err := store.AddManual("配置C", testProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Move(p3.ID, -2); err != nil {
+		t.Fatal(err)
+	}
+	all := store.All()
+	// Store initially has 1 sample profile + p1 + p2 + p3.
+	if len(all) != 4 || all[1].ID != p3.ID || all[2].ID != p1.ID || all[3].ID != p2.ID {
+		t.Fatalf("unexpected order after move up: %+v", all)
+	}
+	reloaded, err := LoadProfiles(idxPath, profDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all2 := reloaded.All()
+	if all2[1].ID != p3.ID {
+		t.Fatalf("order not persisted across reload: %+v", all2)
+	}
+}
+
+func TestProfileStoreStatsCacheInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := LoadProfiles(filepath.Join(dir, "profiles.json"), filepath.Join(dir, "profiles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.AddManual("统计", testProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1 := store.Stats(p.ID)
+	if s1.Proxies != 1 || s1.Groups != 1 || s1.Rules != 1 {
+		t.Fatalf("initial stats = %+v", s1)
+	}
+	if s2 := store.Stats(p.ID); s2 != s1 {
+		t.Fatalf("cached stats = %+v, want %+v", s2, s1)
+	}
+	updated := testProfile + "  - DOMAIN-SUFFIX,example.com,DIRECT\n"
+	if err := store.SaveContent(p.ID, updated); err != nil {
+		t.Fatal(err)
+	}
+	s3 := store.Stats(p.ID)
+	if s3.Rules != 2 {
+		t.Fatalf("stats after SaveContent = %+v, want Rules=2", s3)
+	}
+}

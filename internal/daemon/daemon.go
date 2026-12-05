@@ -41,8 +41,9 @@ type Daemon struct {
 	tray     *trayManager
 	page     atomic.Value
 
-	once sync.Once
-	done chan struct{}
+	refreshCh chan struct{}
+	once      sync.Once
+	done      chan struct{}
 }
 
 // Run starts the daemon and blocks until it shuts down.
@@ -85,11 +86,12 @@ func Run(opts Options) error {
 	ctrl := controller.New(p, settings, profiles, coreMgr, sysProxy)
 
 	d := &Daemon{
-		paths:    p,
-		settings: settings,
-		profiles: profiles,
-		ctrl:     ctrl,
-		done:     make(chan struct{}),
+		paths:     p,
+		settings:  settings,
+		profiles:  profiles,
+		ctrl:      ctrl,
+		refreshCh: make(chan struct{}, 1),
+		done:      make(chan struct{}),
 	}
 	d.page.Store("overview")
 	server, err := ipc.NewServer(p.Socket, d.handle)
@@ -98,6 +100,9 @@ func Run(opts Options) error {
 		return err
 	}
 	d.server = server
+	server.SetOnClientsChanged(func() {
+		ctrl.SetTUIConnected(server.HasRole("tui"))
+	})
 	defer d.Shutdown()
 
 	_ = os.WriteFile(p.DaemonPID, []byte(strconv.Itoa(os.Getpid())), 0o600)
@@ -175,6 +180,9 @@ func (d *Daemon) forwardEvents() {
 		case <-d.done:
 			return
 		case ev := <-d.ctrl.Events():
+			if !d.server.HasRole("tui") {
+				continue
+			}
 			data, err := json.Marshal(ev.Data)
 			if err != nil {
 				continue
@@ -184,57 +192,87 @@ func (d *Daemon) forwardEvents() {
 	}
 }
 
+func (d *Daemon) triggerStateRefresh() {
+	if d.refreshCh == nil {
+		return
+	}
+	select {
+	case d.refreshCh <- struct{}{}:
+	default:
+	}
+}
+
 func (d *Daemon) stateLoop() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var cachedProfiles []ipc.ProfileLite
 	lastProfiles := time.Time{}
+	cachedAutostart := system.AutostartEnabled()
+	lastAutostart := time.Now()
 	var lastState ipc.State
 	haveState := false
+	push := func(forceRefresh bool) {
+		if !d.server.HasNonTUIClients() {
+			return
+		}
+		if forceRefresh || time.Since(lastProfiles) > 15*time.Second {
+			cachedProfiles = d.ctrl.ProfileLites()
+			lastProfiles = time.Now()
+		}
+		if forceRefresh || time.Since(lastAutostart) > 10*time.Second {
+			cachedAutostart = system.AutostartEnabled()
+			lastAutostart = time.Now()
+		}
+		snap := d.ctrl.Snapshot()
+		metrics := d.ctrl.Metrics()
+		proxyGroup, proxyNode, proxyNodes := d.ctrl.PrimarySelector()
+		curGroup, curNode := snap.CurrentGroup, snap.CurrentNode
+		if proxyGroup != "" && proxyNode != "" {
+			curGroup, curNode = proxyGroup, proxyNode
+		}
+		page, _ := d.page.Load().(string)
+		state := ipc.State{
+			AppRunning:      true,
+			CoreState:       string(snap.State),
+			Error:           snap.Error,
+			Mode:            snap.Mode,
+			SystemProxy:     snap.SystemProxy,
+			SystemProxyPref: snap.SystemProxyPref,
+			TUN:             snap.TUN,
+			AllowLAN:        snap.AllowLAN,
+			Autostart:       cachedAutostart,
+			IPv6:            snap.IPv6,
+			ProfileID:       snap.ProfileID,
+			ProfileName:     snap.ProfileName,
+			CurrentGroup:    curGroup,
+			CurrentNode:     curNode,
+			ProxyGroup:      proxyGroup,
+			ProxyNodes:      proxyNodes,
+			SpeedUp:         metrics.Up,
+			SpeedDown:       metrics.Down,
+			UpTotal:         metrics.UpTotal,
+			DownTotal:       metrics.DownTotal,
+			Connections:     metrics.Connections,
+			Memory:          metrics.Memory,
+			Version:         snap.CoreVersion,
+			Page:            page,
+			Profiles:        append([]ipc.ProfileLite(nil), cachedProfiles...),
+			UpdatedAt:       time.Now().Unix(),
+		}
+		if !haveState || !lastState.Equal(state) {
+			d.server.SetState(state)
+			lastState = state
+			haveState = true
+		}
+	}
 	for {
 		select {
 		case <-d.done:
 			return
+		case <-d.refreshCh:
+			push(true)
 		case <-ticker.C:
-			if time.Since(lastProfiles) > 8*time.Second {
-				cachedProfiles = cachedProfiles[:0]
-				for _, p := range d.ctrl.Profiles() {
-					cachedProfiles = append(cachedProfiles, ipc.ProfileLite{ID: p.ID, Name: p.Name, Kind: p.Kind, Current: p.Current})
-				}
-				lastProfiles = time.Now()
-			}
-			snap := d.ctrl.Snapshot()
-			metrics := d.ctrl.Metrics()
-			page, _ := d.page.Load().(string)
-			state := ipc.State{
-				AppRunning:      true,
-				CoreState:       string(snap.State),
-				Error:           snap.Error,
-				Mode:            snap.Mode,
-				SystemProxy:     snap.SystemProxy,
-				SystemProxyPref: snap.SystemProxyPref,
-				TUN:             snap.TUN,
-				AllowLAN:        snap.AllowLAN,
-				Autostart:       system.AutostartEnabled(),
-				IPv6:            snap.IPv6,
-				ProfileID:       snap.ProfileID,
-				ProfileName:     snap.ProfileName,
-				SpeedUp:         metrics.Up,
-				SpeedDown:       metrics.Down,
-				UpTotal:         metrics.UpTotal,
-				DownTotal:       metrics.DownTotal,
-				Connections:     metrics.Connections,
-				Memory:          metrics.Memory,
-				Version:         snap.CoreVersion,
-				Page:            page,
-				Profiles:        append([]ipc.ProfileLite(nil), cachedProfiles...),
-				UpdatedAt:       time.Now().Unix(),
-			}
-			if !haveState || !lastState.Equal(state) {
-				d.server.SetState(state)
-				lastState = state
-				haveState = true
-			}
+			push(false)
 		}
 	}
 }
@@ -348,7 +386,9 @@ func (d *Daemon) handle(cmd string, args map[string]any) (any, error) {
 		if exec == "" {
 			exec = strArg(args, "exec")
 		}
-		return nil, d.ctrl.SetAutostart(boolArg(args, "enabled"), exec)
+		err := d.ctrl.SetAutostart(boolArg(args, "enabled"), exec)
+		d.triggerStateRefresh()
+		return nil, err
 	case "copy-env":
 		s := d.ctrl.Settings()
 		env := fmt.Sprintf("export http_proxy=http://127.0.0.1:%d\nexport https_proxy=http://127.0.0.1:%d\nexport all_proxy=socks5://127.0.0.1:%d\nexport HTTP_PROXY=http://127.0.0.1:%d\nexport HTTPS_PROXY=http://127.0.0.1:%d\nexport ALL_PROXY=socks5://127.0.0.1:%d\nexport no_proxy=localhost,127.0.0.1,::1\nexport NO_PROXY=localhost,127.0.0.1,::1\n", s.MixedPort, s.MixedPort, s.MixedPort, s.MixedPort, s.MixedPort, s.MixedPort)
@@ -388,23 +428,45 @@ func (d *Daemon) handle(cmd string, args map[string]any) (any, error) {
 	case "set-profile-auto-update":
 		return nil, d.ctrl.SetProfileAutoUpdate(strArg(args, "id"), boolArg(args, "enabled"))
 	case "add-remote":
-		return d.ctrl.AddRemoteProfile(strArg(args, "url"), strArg(args, "name"))
+		p, err := d.ctrl.AddRemoteProfile(strArg(args, "url"), strArg(args, "name"))
+		d.triggerStateRefresh()
+		return p, err
 	case "add-local":
-		return d.ctrl.AddLocalProfile(strArg(args, "path"), strArg(args, "name"))
+		p, err := d.ctrl.AddLocalProfile(strArg(args, "path"), strArg(args, "name"))
+		d.triggerStateRefresh()
+		return p, err
 	case "add-manual":
-		return d.ctrl.AddManualProfile(strArg(args, "name"), strArg(args, "text"))
+		p, err := d.ctrl.AddManualProfile(strArg(args, "name"), strArg(args, "text"))
+		d.triggerStateRefresh()
+		return p, err
 	case "update-profile":
-		return d.ctrl.UpdateProfile(strArg(args, "id"))
+		p, err := d.ctrl.UpdateProfile(strArg(args, "id"))
+		d.triggerStateRefresh()
+		return p, err
 	case "update-all-profiles":
-		return d.ctrl.UpdateAllProfiles()
+		n, err := d.ctrl.UpdateAllProfiles()
+		d.triggerStateRefresh()
+		return n, err
 	case "delete-profile":
-		return nil, d.ctrl.DeleteProfile(strArg(args, "id"))
+		err := d.ctrl.DeleteProfile(strArg(args, "id"))
+		d.triggerStateRefresh()
+		return nil, err
 	case "select-profile":
-		return nil, d.ctrl.SelectProfile(strArg(args, "id"))
+		err := d.ctrl.SelectProfile(strArg(args, "id"))
+		d.triggerStateRefresh()
+		return nil, err
 	case "save-profile-content":
-		return nil, d.ctrl.SaveProfileContent(strArg(args, "id"), strArg(args, "text"))
+		err := d.ctrl.SaveProfileContent(strArg(args, "id"), strArg(args, "text"))
+		d.triggerStateRefresh()
+		return nil, err
 	case "rename-profile":
-		return nil, d.ctrl.RenameProfile(strArg(args, "id"), strArg(args, "name"))
+		err := d.ctrl.RenameProfile(strArg(args, "id"), strArg(args, "name"))
+		d.triggerStateRefresh()
+		return nil, err
+	case ipc.CmdMoveProfile:
+		err := d.ctrl.MoveProfile(strArg(args, "id"), intArg(args, "delta"))
+		d.triggerStateRefresh()
+		return nil, err
 	case "export-profile":
 		return nil, d.ctrl.ExportProfile(strArg(args, "id"), strArg(args, "path"))
 	case "test-proxy":
@@ -412,7 +474,9 @@ func (d *Daemon) handle(cmd string, args map[string]any) (any, error) {
 	case "test-group":
 		return d.ctrl.TestGroup(strArg(args, "group"))
 	case "select-proxy":
-		return nil, d.ctrl.SelectProxy(strArg(args, "group"), strArg(args, "name"))
+		err := d.ctrl.SelectProxy(strArg(args, "group"), strArg(args, "name"))
+		d.triggerStateRefresh()
+		return nil, err
 	case "close-connection":
 		return nil, d.ctrl.CloseConnection(strArg(args, "id"))
 	case "close-all-connections":

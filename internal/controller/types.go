@@ -89,9 +89,11 @@ type LogEntry struct {
 type Snapshot struct {
 	State              State         `json:"state"`
 	Error              string        `json:"error"`
-	ProfileID          string        `json:"profile_id"`
-	ProfileName        string        `json:"profile_name"`
-	Mode               string        `json:"mode"`
+	ProfileID          string              `json:"profile_id"`
+	ProfileName        string              `json:"profile_name"`
+	ProfileKind        string              `json:"profile_kind"`
+	Subscription       config.Subscription `json:"subscription"`
+	Mode               string              `json:"mode"`
 	StartedAt          time.Time     `json:"started_at"`
 	Uptime             time.Duration `json:"uptime"`
 	MixedPort          int           `json:"mixed_port"`

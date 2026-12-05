@@ -26,14 +26,16 @@ type Proxy struct {
 	Dialer   string         `json:"dialer-proxy"`
 }
 
-// Delay returns the latest measured delay, or zero.
+// Delay returns the latest measured delay, or zero if untested or timed out.
 func (p Proxy) Delay() int {
-	for i := len(p.History) - 1; i >= 0; i-- {
-		if p.History[i].Delay > 0 {
-			return p.History[i].Delay
-		}
+	if len(p.History) == 0 {
+		return 0
 	}
-	return 0
+	d := p.History[len(p.History)-1].Delay
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 // IsGroup reports whether this entry is a policy group.

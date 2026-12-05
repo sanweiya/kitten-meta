@@ -118,25 +118,25 @@ type profileIndex struct {
 	Items   []Profile `json:"items"`
 }
 
-type cachedData struct {
+type cachedStats struct {
 	modTime int64
 	size    int64
-	data    map[string]any
+	stats   Stats
 }
 
 // Store manages profiles and their current selection.
 type ProfileStore struct {
-	mu       sync.RWMutex
-	index    string
-	dir      string
-	profiles []Profile
-	current  string
-	cache    map[string]cachedData
+	mu         sync.RWMutex
+	index      string
+	dir        string
+	profiles   []Profile
+	current    string
+	statsCache map[string]cachedStats
 }
 
 // LoadProfiles opens the profile index, installing a sample on first run.
 func LoadProfiles(indexPath, dir string) (*ProfileStore, error) {
-	s := &ProfileStore{index: indexPath, dir: dir, cache: map[string]cachedData{}}
+	s := &ProfileStore{index: indexPath, dir: dir, statsCache: map[string]cachedStats{}}
 	existed := false
 	if data, err := os.ReadFile(indexPath); err == nil {
 		existed = true
@@ -308,7 +308,8 @@ func (s *ProfileStore) AddRemote(rawURL, name string, proxyPort int) (Profile, e
 		return Profile{}, profileErr("请输入有效的订阅链接（http/https）")
 	}
 	text, headers, err := netutil.FetchText(context.Background(), rawURL, map[string]string{
-		"Accept": "text/yaml, application/yaml, text/plain, */*",
+		"Accept":     "text/yaml, application/yaml, text/plain, */*",
+		"User-Agent": "clash.meta/1.19.0 KittenMeta",
 	}, proxyPort, 24<<20)
 	if err != nil {
 		return Profile{}, profileErr("下载订阅失败：%s", err)
@@ -403,7 +404,8 @@ func (s *ProfileStore) Update(id string, proxyPort int) (Profile, error) {
 		return Profile{}, profileErr("本地配置无需从网络更新")
 	}
 	text, headers, err := netutil.FetchText(context.Background(), p.URL, map[string]string{
-		"Accept": "text/yaml, application/yaml, text/plain, */*",
+		"Accept":     "text/yaml, application/yaml, text/plain, */*",
+		"User-Agent": "clash.meta/1.19.0 KittenMeta",
 	}, proxyPort, 24<<20)
 	if err != nil {
 		return Profile{}, profileErr("下载订阅失败：%s", err)
@@ -417,6 +419,7 @@ func (s *ProfileStore) Update(id string, proxyPort int) (Profile, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.statsCache, p.Path(s.dir))
 	item := s.findLocked(id)
 	if item == nil {
 		return Profile{}, profileErr("配置不存在")
@@ -448,6 +451,7 @@ func (s *ProfileStore) SaveContent(id, text string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.statsCache, p.Path(s.dir))
 	if item := s.findLocked(id); item != nil {
 		item.UpdatedAt = time.Now().Unix()
 	}
@@ -482,6 +486,55 @@ func (s *ProfileStore) Rename(id, name string) error {
 	return s.saveLocked()
 }
 
+// Move shifts a profile up (delta < 0) or down (delta > 0) in the list.
+func (s *ProfileStore) Move(id string, delta int) error {
+	if delta == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ordered := make([]Profile, len(s.profiles))
+	copy(ordered, s.profiles)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].Order == ordered[j].Order {
+			return ordered[i].CreatedAt < ordered[j].CreatedAt
+		}
+		return ordered[i].Order < ordered[j].Order
+	})
+	idx := -1
+	for i := range ordered {
+		if ordered[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return profileErr("配置不存在")
+	}
+	target := idx + delta
+	if target < 0 {
+		target = 0
+	}
+	if target >= len(ordered) {
+		target = len(ordered) - 1
+	}
+	if target == idx {
+		return nil
+	}
+	item := ordered[idx]
+	if target < idx {
+		copy(ordered[target+1:idx+1], ordered[target:idx])
+	} else {
+		copy(ordered[idx:target], ordered[idx+1:target+1])
+	}
+	ordered[target] = item
+	for i := range ordered {
+		ordered[i].Order = i
+	}
+	s.profiles = ordered
+	return s.saveLocked()
+}
+
 // Delete removes a profile and its YAML file.
 func (s *ProfileStore) Delete(id string) error {
 	s.mu.Lock()
@@ -501,6 +554,7 @@ func (s *ProfileStore) Delete(id string) error {
 	if err := s.saveLocked(); err != nil {
 		return err
 	}
+	delete(s.statsCache, p.Path(s.dir))
 	_ = os.Remove(p.Path(s.dir))
 	return nil
 }
@@ -518,7 +572,7 @@ func (s *ProfileStore) Content(id string) (string, error) {
 	return string(data), nil
 }
 
-// Data returns a deep copy of the parsed YAML.
+// Data parses and returns the profile YAML without pinning the full AST in memory.
 func (s *ProfileStore) Data(id string) (map[string]any, error) {
 	p, ok := s.Get(id)
 	if !ok {
@@ -529,12 +583,6 @@ func (s *ProfileStore) Data(id string) (map[string]any, error) {
 	if err != nil {
 		return nil, profileErr("无法读取配置：%s", err)
 	}
-	s.mu.RLock()
-	cached, found := s.cache[file]
-	s.mu.RUnlock()
-	if found && cached.modTime == st.ModTime().UnixNano() && cached.size == st.Size() {
-		return deepCopyMap(cached.data), nil
-	}
 	text, err := os.ReadFile(file)
 	if err != nil {
 		return nil, profileErr("无法读取配置：%s", err)
@@ -543,21 +591,44 @@ func (s *ProfileStore) Data(id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	stats := statsFromData(data)
 	s.mu.Lock()
-	if len(s.cache) > 12 {
-		s.cache = map[string]cachedData{}
+	if s.statsCache == nil {
+		s.statsCache = map[string]cachedStats{}
 	}
-	s.cache[file] = cachedData{modTime: st.ModTime().UnixNano(), size: st.Size(), data: deepCopyMap(data)}
+	if len(s.statsCache) > 32 {
+		s.statsCache = map[string]cachedStats{}
+	}
+	s.statsCache[file] = cachedStats{modTime: st.ModTime().UnixNano(), size: st.Size(), stats: stats}
 	s.mu.Unlock()
 	return data, nil
 }
 
-// Stats counts proxies, groups, rules and providers.
+// Stats counts proxies, groups, rules and providers, caching only the 4 integer counts.
 func (s *ProfileStore) Stats(id string) Stats {
+	p, ok := s.Get(id)
+	if !ok {
+		return Stats{}
+	}
+	file := p.Path(s.dir)
+	st, err := os.Stat(file)
+	if err != nil {
+		return Stats{}
+	}
+	s.mu.RLock()
+	cached, found := s.statsCache[file]
+	s.mu.RUnlock()
+	if found && cached.modTime == st.ModTime().UnixNano() && cached.size == st.Size() {
+		return cached.stats
+	}
 	data, err := s.Data(id)
 	if err != nil {
 		return Stats{}
 	}
+	return statsFromData(data)
+}
+
+func statsFromData(data map[string]any) Stats {
 	return Stats{
 		Proxies:   len(asSlice(data["proxies"])),
 		Groups:    len(asSlice(data["proxy-groups"])),

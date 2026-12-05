@@ -5,17 +5,27 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cx/kitten-meta/internal/config"
 	"github.com/cx/kitten-meta/internal/core"
+	"github.com/cx/kitten-meta/internal/ipc"
 	"github.com/cx/kitten-meta/internal/mihomo"
 	"github.com/cx/kitten-meta/internal/paths"
 	"github.com/cx/kitten-meta/internal/system"
+)
+
+const (
+	historyLimit = 120
+	activeLogCap = 1000
+	idleLogCap   = 300
 )
 
 // Controller owns all mutable application state.
@@ -39,6 +49,7 @@ type Controller struct {
 	logs         []LogEntry
 	proxies      map[string]mihomo.Proxy
 	proxyOrder   map[string][]string
+	groupOrder   map[string]int
 	rules        []mihomo.Rule
 	connections  []mihomo.Connection
 
@@ -64,9 +75,10 @@ type Controller struct {
 	netAdmin      bool
 	proxyActive   bool
 
-	events     chan Event
-	loopCancel context.CancelFunc
-	loopDone   chan struct{}
+	events       chan Event
+	loopCancel   context.CancelFunc
+	loopDone     chan struct{}
+	tuiConnected atomic.Bool
 
 	lastAutoUpdate time.Time
 }
@@ -82,6 +94,7 @@ func New(p paths.Paths, settings *config.SettingsStore, profiles *config.Profile
 		state:       StateStopped,
 		proxies:     map[string]mihomo.Proxy{},
 		proxyOrder:  map[string][]string{},
+		groupOrder:  map[string]int{},
 		events:      make(chan Event, 1024),
 		loopDone:    make(chan struct{}),
 	}
@@ -101,6 +114,32 @@ func New(p paths.Paths, settings *config.SettingsStore, profiles *config.Profile
 
 // Events returns the event stream. The channel is never closed.
 func (c *Controller) Events() <-chan Event { return c.events }
+
+// SetTUIConnected tells the controller whether at least one TUI front-end is
+// attached. When detached, background polling slows down and TUI-only caches
+// are released to save CPU and memory.
+func (c *Controller) SetTUIConnected(connected bool) {
+	prev := c.tuiConnected.Swap(connected)
+	if connected && !prev && c.core != nil {
+		c.mu.RLock()
+		running := c.state == StateRunning
+		c.mu.RUnlock()
+		if running {
+			go c.pollConnections()
+			go c.pollNode()
+		}
+		return
+	}
+	if !connected && prev {
+		c.mu.Lock()
+		c.connections = nil
+		c.rules = nil
+		c.logs = trimBounded(c.logs, idleLogCap)
+		c.history = trimBounded(c.history, historyLimit)
+		c.mu.Unlock()
+		go releaseUnusedMemory()
+	}
+}
 
 func (c *Controller) emit(t EventType, data any) {
 	select {
@@ -147,6 +186,8 @@ func (c *Controller) Snapshot() Snapshot {
 		Error:              lastErr,
 		ProfileID:          profile.ID,
 		ProfileName:        profile.Name,
+		ProfileKind:        profile.Kind,
+		Subscription:       profile.Subscription,
 		Mode:               s.Mode,
 		StartedAt:          startedAt,
 		Uptime:             uptime,
@@ -199,18 +240,38 @@ func (c *Controller) Logs() []LogEntry {
 	return append([]LogEntry(nil), c.logs...)
 }
 
-// Connections returns a copy of the live connection list.
+// Connections returns a copy of the live connection list, fetching on demand
+// if the idle cache was cleared while the core is running.
 func (c *Controller) Connections() []mihomo.Connection {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return append([]mihomo.Connection(nil), c.connections...)
+	conns := c.connections
+	running := c.state == StateRunning
+	c.mu.RUnlock()
+	if conns == nil && running && c.core != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		data, err := c.core.API().Connections(ctx)
+		cancel()
+		if err == nil {
+			return append([]mihomo.Connection(nil), data.Connections...)
+		}
+	}
+	return append([]mihomo.Connection(nil), conns...)
 }
 
-// Rules returns a copy of the active rule list.
+// Rules returns a copy of the active rule list, fetching on demand if the idle
+// cache was cleared while the core is running.
 func (c *Controller) Rules() []mihomo.Rule {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return append([]mihomo.Rule(nil), c.rules...)
+	rules := c.rules
+	running := c.state == StateRunning
+	c.mu.RUnlock()
+	if rules == nil && running && c.core != nil {
+		c.RefreshRules()
+		c.mu.RLock()
+		rules = c.rules
+		c.mu.RUnlock()
+	}
+	return append([]mihomo.Rule(nil), rules...)
 }
 
 // Proxies returns the proxy table plus group ordering.
@@ -225,7 +286,54 @@ func (c *Controller) Proxies() ProxiesView {
 	for k, v := range c.proxyOrder {
 		order[k] = append([]string(nil), v...)
 	}
-	return ProxiesView{Groups: sortedGroups(c.proxies), Nodes: nodes, Order: order}
+	return ProxiesView{Groups: sortedGroupsWithOrder(c.proxies, c.groupOrder), Nodes: nodes, Order: order}
+}
+
+// PrimarySelector returns the primary manual selector group, its selected node,
+// and up to 64 node names for lightweight UI/tray menus.
+func (c *Controller) PrimarySelector() (group, current string, nodes []string) {
+	mode := c.settings.Snapshot().Mode
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.state != StateRunning || len(c.proxies) == 0 {
+		return "", "", nil
+	}
+	pick := func(name string) (string, string, []string) {
+		p, ok := c.proxies[name]
+		if !ok || !p.IsGroup() {
+			return "", "", nil
+		}
+		order := c.proxyOrder[name]
+		if len(order) > 64 {
+			order = order[:64]
+		}
+		return name, p.Now, append([]string(nil), order...)
+	}
+	if mode == "global" {
+		if g, cur, list := pick("GLOBAL"); g != "" {
+			return g, cur, list
+		}
+	}
+	for _, name := range sortedGroupsWithOrder(c.proxies, c.groupOrder) {
+		if p := c.proxies[name]; p.Type == "Selector" && name != "GLOBAL" {
+			return pick(name)
+		}
+	}
+	if g, cur, list := pick("GLOBAL"); g != "" {
+		return g, cur, list
+	}
+	return "", "", nil
+}
+
+// ProfileLites returns lightweight profile metadata without computing YAML stats.
+func (c *Controller) ProfileLites() []ipc.ProfileLite {
+	all := c.profiles.All()
+	current := c.profiles.CurrentID()
+	out := make([]ipc.ProfileLite, 0, len(all))
+	for _, p := range all {
+		out = append(out, ipc.ProfileLite{ID: p.ID, Name: p.Name, Kind: p.Kind, Current: p.ID == current})
+	}
+	return out
 }
 
 // Profiles returns profiles with cached stats.
@@ -301,6 +409,8 @@ func (c *Controller) startLocked(ctx context.Context) error {
 		c.failStart(err)
 		return err
 	}
+	groupOrder := extractGroupOrder(data)
+	data = nil
 	s := c.settings.Snapshot()
 	api := c.core.API()
 	modeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -315,6 +425,7 @@ func (c *Controller) startLocked(ctx context.Context) error {
 	c.mu.Lock()
 	c.state = StateRunning
 	c.startedAt = time.Now()
+	c.groupOrder = groupOrder
 	c.metrics = Metrics{UpdatedAt: time.Now()}
 	c.history = nil
 	c.lastPoll = time.Time{}
@@ -330,6 +441,9 @@ func (c *Controller) startLocked(ctx context.Context) error {
 	c.emit(EventState, c.Snapshot())
 	c.emit(EventMetrics, c.Metrics())
 	go c.refreshCoreInfo(context.Background())
+	go c.pollNode()
+	go c.pollConnections()
+	go releaseUnusedMemory()
 
 	if s.SystemProxyPreference {
 		if _, err := c.systemProxy.Apply(s.MixedPort); err != nil {
@@ -544,7 +658,7 @@ func (c *Controller) SetTUN(enabled bool) error {
 			return actionErr("未找到 mihomo 内核，请先在设置页按 i 安装")
 		}
 		if !c.core.NetAdminAvailable() {
-			return actionErr("TUN 模式需要 CAP_NET_ADMIN/CAP_NET_RAW 权限，请在设置页按 g 授权，或以 root 运行")
+			return actionErr("TUN 模式需要 CAP_NET_ADMIN/CAP_NET_RAW 权限，请在设置页按 y 授权，或以 root 运行")
 		}
 	}
 	c.mu.RLock()
@@ -764,13 +878,12 @@ func (c *Controller) onTraffic(data []byte) {
 	c.metrics.UpdatedAt = now
 	c.wsTrafficActive = true
 	c.lastTrafficAt = now
-	c.history = append(c.history, Sample{At: now, Up: c.metrics.Up, Down: c.metrics.Down})
-	if len(c.history) > 120 {
-		c.history = c.history[len(c.history)-120:]
-	}
+	c.history = appendBounded(c.history, Sample{At: now, Up: c.metrics.Up, Down: c.metrics.Down}, historyLimit)
 	m := c.metrics
 	c.mu.Unlock()
-	c.emit(EventTraffic, m)
+	if c.tuiConnected.Load() {
+		c.emit(EventTraffic, m)
+	}
 }
 
 func (c *Controller) seedCoreLogs() {
@@ -807,14 +920,16 @@ func (c *Controller) seedCoreLogs() {
 	if len(entries) == 0 {
 		return
 	}
+	limit := c.logLimit()
 	c.mu.Lock()
-	c.logs = append(c.logs, entries...)
-	if len(c.logs) > 1500 {
-		c.logs = c.logs[len(c.logs)-1500:]
+	for _, e := range entries {
+		c.logs = appendBounded(c.logs, e, limit)
 	}
 	c.mu.Unlock()
-	for _, e := range entries {
-		c.emit(EventLog, e)
+	if c.tuiConnected.Load() {
+		for _, e := range entries {
+			c.emit(EventLog, e)
+		}
 	}
 }
 
@@ -824,13 +939,51 @@ func (c *Controller) onLog(data []byte) {
 		return
 	}
 	entry := LogEntry{At: time.Now(), Level: strings.ToLower(l.Type), Payload: l.Payload}
+	limit := c.logLimit()
 	c.mu.Lock()
-	c.logs = append(c.logs, entry)
-	if len(c.logs) > 1500 {
-		c.logs = c.logs[len(c.logs)-1500:]
-	}
+	c.logs = appendBounded(c.logs, entry, limit)
 	c.mu.Unlock()
-	c.emit(EventLog, entry)
+	if c.tuiConnected.Load() {
+		c.emit(EventLog, entry)
+	}
+}
+
+func (c *Controller) logLimit() int {
+	if c.tuiConnected.Load() {
+		return activeLogCap
+	}
+	return idleLogCap
+}
+
+func appendBounded[T any](s []T, item T, limit int) []T {
+	if limit <= 0 {
+		return nil
+	}
+	if len(s) < limit {
+		return append(s, item)
+	}
+	drop := len(s) - limit + 1
+	copy(s, s[drop:])
+	n := len(s) - drop
+	clear(s[n:])
+	return append(s[:n], item)
+}
+
+func trimBounded[T any](s []T, limit int) []T {
+	if len(s) <= limit {
+		return s
+	}
+	if limit <= 0 {
+		return nil
+	}
+	out := make([]T, limit)
+	copy(out, s[len(s)-limit:])
+	return out
+}
+
+func releaseUnusedMemory() {
+	runtime.GC()
+	debug.FreeOSMemory()
 }
 
 // ClearLogs empties the log ring.
@@ -851,15 +1004,72 @@ func (c *Controller) ExportLogs(path string) error {
 	return os.WriteFile(path, []byte(b.String()), 0o600)
 }
 
+func extractGroupOrder(data map[string]any) map[string]int {
+	order := map[string]int{}
+	raw, _ := data["proxy-groups"].([]any)
+	for _, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := m["name"].(string)
+		if name == "" {
+			continue
+		}
+		if _, exists := order[name]; !exists {
+			order[name] = len(order)
+		}
+	}
+	return order
+}
+
 func sortedGroups(proxies map[string]mihomo.Proxy) []string {
+	return sortedGroupsWithOrder(proxies, nil)
+}
+
+func sortedGroupsWithOrder(proxies map[string]mihomo.Proxy, configOrder map[string]int) []string {
 	var groups []string
 	for name, p := range proxies {
 		if p.IsGroup() {
 			groups = append(groups, name)
 		}
 	}
+	globalPos := map[string]int{}
+	if g, ok := proxies["GLOBAL"]; ok {
+		for i, name := range g.All {
+			if _, exists := globalPos[name]; !exists {
+				globalPos[name] = i
+			}
+		}
+	}
 	sort.SliceStable(groups, func(i, j int) bool {
-		return groupRank(groups[i], proxies[groups[i]]) < groupRank(groups[j], proxies[groups[j]])
+		a, b := groups[i], groups[j]
+		if a == "GLOBAL" || b == "GLOBAL" {
+			return a != "GLOBAL"
+		}
+		if len(configOrder) > 0 {
+			ai, aInCfg := configOrder[a]
+			bi, bInCfg := configOrder[b]
+			if aInCfg != bInCfg {
+				return aInCfg
+			}
+			if aInCfg && ai != bi {
+				return ai < bi
+			}
+		}
+		ra, rb := groupRank(a, proxies[a]), groupRank(b, proxies[b])
+		if ra != rb {
+			return ra < rb
+		}
+		ag, aInGlobal := globalPos[a]
+		bg, bInGlobal := globalPos[b]
+		if aInGlobal != bInGlobal {
+			return aInGlobal
+		}
+		if aInGlobal && ag != bg {
+			return ag < bg
+		}
+		return a < b
 	})
 	return groups
 }

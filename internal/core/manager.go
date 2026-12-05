@@ -60,6 +60,8 @@ type Manager struct {
 	cmd         *exec.Cmd
 	waitCh      chan struct{}
 	api         *mihomo.Client
+	apiPort     int
+	apiSecret   string
 	startedAt   time.Time
 	intentional bool
 	onExit      func(code int, err error)
@@ -73,16 +75,25 @@ type Manager struct {
 func New(p paths.Paths, st *config.SettingsStore) *Manager {
 	s := st.Snapshot()
 	return &Manager{
-		paths:    p,
-		settings: st,
-		api:      mihomo.NewClient(s.APIPort, s.APISecret),
+		paths:     p,
+		settings:  st,
+		api:       mihomo.NewClient(s.APIPort, s.APISecret),
+		apiPort:   s.APIPort,
+		apiSecret: s.APISecret,
 	}
 }
 
-// API returns a client using the current settings. It is cheap to call.
+// API returns a reusable client for the current controller settings.
 func (m *Manager) API() *mihomo.Client {
 	s := m.settings.Snapshot()
-	return mihomo.NewClient(s.APIPort, s.APISecret)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.api == nil || m.apiPort != s.APIPort || m.apiSecret != s.APISecret {
+		m.api = mihomo.NewClient(s.APIPort, s.APISecret)
+		m.apiPort = s.APIPort
+		m.apiSecret = s.APISecret
+	}
+	return m.api
 }
 
 // Binary locates an executable mihomo.
@@ -212,7 +223,7 @@ func (m *Manager) Start(ctx context.Context, profile map[string]any, progress Pr
 	}
 	s := m.settings.Snapshot()
 	if s.TUN && !m.NetAdminAvailable() {
-		return coreErr("TUN 模式需要 CAP_NET_ADMIN/CAP_NET_RAW 权限，请在设置页按 g 授权，或以 root 运行")
+		return coreErr("TUN 模式需要 CAP_NET_ADMIN/CAP_NET_RAW 权限，请在设置页按 y 授权，或以 root 运行")
 	}
 	report(progress, 2, "检查端口与上次会话…")
 	if err := m.cleanupStale(); err != nil {
@@ -382,6 +393,9 @@ func (m *Manager) validate(ctx context.Context, binary, cfgPath string) (bool, s
 func (m *Manager) env() []string {
 	env := os.Environ()
 	env = append(env, "MIHOMO_HOME="+m.paths.Data)
+	if _, ok := os.LookupEnv("GOGC"); !ok {
+		env = append(env, "GOGC=50")
+	}
 	return env
 }
 
@@ -455,9 +469,31 @@ func processAlive(pid int) bool {
 	return true
 }
 
-// LogTail returns the last n lines of the core log.
+// LogTail returns the last n lines of the core log without loading large files whole.
 func (m *Manager) LogTail(n int) string {
-	data, err := os.ReadFile(m.paths.CoreLog)
+	if n <= 0 {
+		return ""
+	}
+	f, err := os.Open(m.paths.CoreLog)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	const maxRead = 64 << 10
+	if st, err := f.Stat(); err == nil && st.Size() > maxRead {
+		if _, err := f.Seek(-maxRead, io.SeekEnd); err == nil {
+			data, err := io.ReadAll(f)
+			if err != nil {
+				return ""
+			}
+			// Drop the partial first line after a mid-file seek.
+			if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
+				data = data[idx+1:]
+			}
+			return tailLines(string(data), n)
+		}
+	}
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return ""
 	}

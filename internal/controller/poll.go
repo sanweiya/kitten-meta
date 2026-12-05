@@ -27,13 +27,20 @@ func (c *Controller) loop(ctx context.Context) {
 				continue
 			}
 			now := time.Now()
-			if now.Sub(lastPoll) >= 2*time.Second {
+			tuiActive := c.tuiConnected.Load()
+			connInterval := 30 * time.Second
+			nodeInterval := 60 * time.Second
+			if tuiActive {
+				connInterval = 2 * time.Second
+				nodeInterval = 8 * time.Second
+			}
+			if now.Sub(lastPoll) >= connInterval {
 				c.mu.Lock()
 				c.lastPoll = now
 				c.mu.Unlock()
 				go c.pollConnections()
 			}
-			if now.Sub(lastNode) >= 8*time.Second {
+			if now.Sub(lastNode) >= nodeInterval {
 				c.mu.Lock()
 				c.lastNodePoll = now
 				c.mu.Unlock()
@@ -46,6 +53,9 @@ func (c *Controller) loop(ctx context.Context) {
 }
 
 func (c *Controller) pollConnections() {
+	if c.core == nil {
+		return
+	}
 	c.mu.RLock()
 	if c.state != StateRunning {
 		c.mu.RUnlock()
@@ -60,11 +70,15 @@ func (c *Controller) pollConnections() {
 		return
 	}
 	now := time.Now()
+	tuiActive := c.tuiConnected.Load()
+	var conns []mihomo.Connection
+	if tuiActive {
+		conns = append([]mihomo.Connection(nil), data.Connections...)
+	}
 	c.mu.Lock()
 	c.apiFailures = 0
-	conns := append([]mihomo.Connection(nil), data.Connections...)
 	c.connections = conns
-	c.metrics.Connections = len(conns)
+	c.metrics.Connections = len(data.Connections)
 	c.metrics.Memory = data.Memory
 	if c.metrics.Memory <= 0 {
 		c.metrics.Memory = c.core.Memory()
@@ -93,10 +107,7 @@ func (c *Controller) pollConnections() {
 				if up >= 0 {
 					c.metrics.Up = int64(float64(up) / elapsed)
 				}
-				c.history = append(c.history, Sample{At: now, Up: c.metrics.Up, Down: c.metrics.Down})
-				if len(c.history) > 120 {
-					c.history = c.history[len(c.history)-120:]
-				}
+				c.history = appendBounded(c.history, Sample{At: now, Up: c.metrics.Up, Down: c.metrics.Down}, historyLimit)
 			}
 		}
 		c.lastDownTotal = data.DownloadTotal
@@ -106,8 +117,10 @@ func (c *Controller) pollConnections() {
 	c.metrics.UpdatedAt = now
 	m := c.metrics
 	c.mu.Unlock()
-	c.emit(EventConnections, conns)
-	c.emit(EventMetrics, m)
+	if tuiActive {
+		c.emit(EventConnections, conns)
+		c.emit(EventMetrics, m)
+	}
 }
 
 func (c *Controller) noteAPIFailure(err error) {
@@ -121,6 +134,9 @@ func (c *Controller) noteAPIFailure(err error) {
 }
 
 func (c *Controller) pollNode() {
+	if c.core == nil {
+		return
+	}
 	c.mu.RLock()
 	if c.state != StateRunning {
 		c.mu.RUnlock()
@@ -151,7 +167,9 @@ func (c *Controller) storeProxies(proxies map[string]mihomo.Proxy) {
 	changed := group != c.currentGroup || node != c.currentNode
 	c.currentGroup, c.currentNode = group, node
 	c.mu.Unlock()
-	c.emit(EventProxies, c.Proxies())
+	if c.tuiConnected.Load() {
+		c.emit(EventProxies, c.Proxies())
+	}
 	if changed {
 		c.emit(EventNode, map[string]string{"group": group, "node": node})
 		c.emit(EventState, c.Snapshot())
@@ -274,6 +292,19 @@ func (c *Controller) TestGroup(group string) (map[string]int, error) {
 	if err != nil {
 		return nil, actionErr("延迟测试失败：%s", err)
 	}
+	// Mark group members absent from the response as timed out (0) so stale
+	// positive latencies do not linger after a node becomes unreachable.
+	c.mu.RLock()
+	order := append([]string(nil), c.proxyOrder[group]...)
+	for _, name := range order {
+		if _, ok := result[name]; ok || name == "DIRECT" || name == "REJECT" {
+			continue
+		}
+		if p, exists := c.proxies[name]; exists && !p.IsGroup() {
+			result[name] = 0
+		}
+	}
+	c.mu.RUnlock()
 	c.recordDelay(result)
 	return result, nil
 }
@@ -286,10 +317,7 @@ func (c *Controller) recordDelay(delays map[string]int) {
 		if !ok {
 			continue
 		}
-		p.History = append(p.History, mihomo.HistoryPoint{Time: time.Unix(now, 0).Format(time.RFC3339), Delay: delay})
-		if len(p.History) > 20 {
-			p.History = p.History[len(p.History)-20:]
-		}
+		p.History = appendBounded(p.History, mihomo.HistoryPoint{Time: time.Unix(now, 0).Format(time.RFC3339), Delay: delay}, 20)
 		c.proxies[name] = p
 	}
 	c.mu.Unlock()

@@ -36,9 +36,10 @@ type Server struct {
 	path    string
 	handler Handler
 
-	mu      sync.RWMutex
-	clients map[*serverClient]struct{}
-	state   State
+	mu               sync.RWMutex
+	clients          map[*serverClient]struct{}
+	state            State
+	onClientsChanged func()
 
 	listener net.Listener
 	once     sync.Once
@@ -82,6 +83,22 @@ func (s *Server) SetHandler(h Handler) {
 	s.mu.Unlock()
 }
 
+// SetOnClientsChanged installs a callback invoked when clients connect or leave.
+func (s *Server) SetOnClientsChanged(fn func()) {
+	s.mu.Lock()
+	s.onClientsChanged = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) notifyClientsChanged() {
+	s.mu.RLock()
+	fn := s.onClientsChanged
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (s *Server) acceptLoop() {
 	defer close(s.done)
 	for {
@@ -112,10 +129,12 @@ func (s *Server) handle(conn net.Conn) {
 	state := s.state
 	handler := s.handler
 	s.mu.Unlock()
+	s.notifyClientsChanged()
 	defer func() {
 		s.mu.Lock()
 		delete(s.clients, client)
 		s.mu.Unlock()
+		s.notifyClientsChanged()
 		_ = conn.Close()
 	}()
 	_ = client.send(Envelope{Type: TypeState, State: &state})
@@ -172,6 +191,18 @@ func (s *Server) HasRole(role string) bool {
 	defer s.mu.RUnlock()
 	for c := range s.clients {
 		if c.role == role {
+			return true
+		}
+	}
+	return false
+}
+
+// HasNonTUIClients reports whether any non-TUI client (such as the tray) is connected.
+func (s *Server) HasNonTUIClients() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for c := range s.clients {
+		if c.role != "tui" {
 			return true
 		}
 	}
