@@ -1,5 +1,6 @@
 /bin/
 /dist/
+/docs/reviews/
 *.test
 *.out
 .DS_Store
