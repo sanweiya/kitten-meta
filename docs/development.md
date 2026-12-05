@@ -60,6 +60,6 @@ make install-user
   - `KITTEN_META_HOME`（数据目录）
   - `KITTEN_META_CONFIG`（配置目录）
   - `KITTEN_META_RUNTIME`（socket 与 pid 目录；`Paths.Ensure()` 校验其为非符号链接、属主为当前 UID 且权限 `0700`，以 `sudo` 运行时须使用独立目录或取消 `XDG_RUNTIME_DIR`）
-  - `KITTEN_META_SOCKET`（显式控制 socket 路径；`DaemonLock` 自动绑定为 `<socket>.daemon.lock`，支持同 runtime 多 socket 实例）
+  - `KITTEN_META_SOCKET`（显式控制 socket 路径；后台实例锁位于 `$XDG_RUNTIME_DIR/kitten-meta-locks/`，未设置 `XDG_RUNTIME_DIR` 时为 `/tmp/kitten-meta-locks-<uid>/`，并按 `KITTEN_META_HOME`、`KITTEN_META_CONFIG`、`KITTEN_META_RUNTIME` 三个目录分别加锁。任一目录被共享都会拒绝第二个 daemon，避免共享 `settings.json`、`profiles.json`、`config.yaml` 与轮转日志。并行多实例须同时设置独立的 `KITTEN_META_HOME`、`KITTEN_META_CONFIG` 与 `KITTEN_META_RUNTIME`；使用 `--socket` 连接其他独立实例时，前端会自动按 socket 隔离 `TUILock` 与 `TUILog`）
 - **控制指令联动位置**：新增或修改控制指令时，注意同步检查 `internal/ipc/protocol.go`、`internal/daemon`、`internal/controller/remote.go`、`internal/tui/backend.go` 及 `internal/tray/menu.go`。
 - **TUI 回归测试重点**：涉及页面布局、`footerHints`、弹窗或鼠标命中区域时，需同时兼容常规侧栏布局与窄屏 `compact` 模式，并检查 `internal/tui/render_test.go`、`toast_test.go`。

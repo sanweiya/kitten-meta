@@ -2,6 +2,8 @@
 package paths
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -78,26 +80,76 @@ func Resolve() Paths {
 		Socket:     socket,
 		TrayLog:    filepath.Join(data, "logs", "tray.log"),
 		DaemonLog:  filepath.Join(data, "logs", "daemon.log"),
-		TUILog:     filepath.Join(data, "logs", "tui.log"),
-		TUILock:    filepath.Join(runtime, "tui.lock"),
+		TUILog:     tuiLogForSocket(filepath.Join(data, "logs"), runtime, socket),
+		TUILock:    tuiLockForSocket(runtime, socket),
 		DaemonPID:  filepath.Join(runtime, "daemon.pid"),
-		DaemonLock: daemonLockForSocket(socket),
+		DaemonLock: DaemonLockForRoot(runtime),
 	}
 	return p
 }
 
-// WithSocket returns a copy of p bound to socket and its matching daemon lock.
+// DaemonLockDir is the per-user directory that holds daemon instance locks.
+// Locks live outside data/config/runtime so a read-only root remains usable and
+// every shared root can be guarded independently.
+func DaemonLockDir() string {
+	dir := ""
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
+		dir = filepath.Join(runtimeDir, "kitten-meta-locks")
+	} else {
+		dir = filepath.Join(os.TempDir(), fmt.Sprintf("kitten-meta-locks-%d", uid()))
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
+
+// DaemonLockForRoot returns the instance lock guarding one shared root.
+func DaemonLockForRoot(root string) string {
+	root = filepath.Clean(root)
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	sum := sha256.Sum256([]byte(root))
+	return filepath.Join(DaemonLockDir(), hex.EncodeToString(sum[:8])+".daemon.lock")
+}
+
+// WithSocket returns a copy of p bound to socket and its matching TUI lock/log.
+// DaemonLock stays bound to the runtime root; daemon.Run additionally locks the
+// data and config roots so instances cannot share any mutable directory.
 func (p Paths) WithSocket(socket string) Paths {
 	if socket == "" {
 		return p
 	}
 	p.Socket = socket
-	p.DaemonLock = daemonLockForSocket(socket)
+	p.TUILock = tuiLockForSocket(p.Runtime, socket)
+	p.TUILog = tuiLogForSocket(p.Logs, p.Runtime, socket)
 	return p
 }
 
-func daemonLockForSocket(socket string) string {
-	return socket + ".daemon.lock"
+func isDefaultSocket(runtime, socket string) bool {
+	if socket == "" {
+		return true
+	}
+	return filepath.Clean(socket) == filepath.Join(filepath.Clean(runtime), "control.sock")
+}
+
+func tuiLockForSocket(runtime, socket string) string {
+	if isDefaultSocket(runtime, socket) {
+		return filepath.Join(runtime, "tui.lock")
+	}
+	return socket + ".tui.lock"
+}
+
+func tuiLogForSocket(logs, runtime, socket string) string {
+	if isDefaultSocket(runtime, socket) {
+		return filepath.Join(logs, "tui.log")
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(socket)))
+	return filepath.Join(logs, "tui-"+hex.EncodeToString(sum[:4])+".log")
 }
 
 // IsLockContention reports whether an flock error indicates the lock is
@@ -119,6 +171,10 @@ func (p Paths) Ensure() error {
 	}
 	return nil
 }
+
+// EnsurePrivateDir creates dir with mode 0700 and verifies it is a real
+// directory owned by the current user. It is used for runtime and lock roots.
+func EnsurePrivateDir(dir string) error { return ensurePrivateDir(dir) }
 
 func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -158,6 +214,7 @@ type RotatingWriter struct {
 	maxBytes int64
 	file     *os.File
 	size     int64
+	closed   bool
 }
 
 // OpenRotatingWriter rotates path if already oversized and opens it for append.
@@ -183,11 +240,24 @@ func OpenRotatingWriter(path string, maxBytes int64) (*RotatingWriter, error) {
 }
 
 // Write implements io.Writer, rotating to path.1 once maxBytes is exceeded.
+// If reopening after a rotation fails transiently, subsequent writes attempt to
+// reopen path instead of leaving the logger permanently dead.
 func (w *RotatingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil {
+	if w.closed {
 		return 0, os.ErrClosed
+	}
+	if w.file == nil {
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return 0, err
+		}
+		w.file = f
+		w.size = 0
+		if st, err := f.Stat(); err == nil {
+			w.size = st.Size()
+		}
 	}
 	if w.maxBytes > 0 && w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
 		_ = w.file.Close()
@@ -199,6 +269,9 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 		}
 		w.file = f
 		w.size = 0
+		if st, err := f.Stat(); err == nil {
+			w.size = st.Size()
+		}
 	}
 	n, err := w.file.Write(p)
 	w.size += int64(n)
@@ -209,6 +282,7 @@ func (w *RotatingWriter) Write(p []byte) (int, error) {
 func (w *RotatingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}

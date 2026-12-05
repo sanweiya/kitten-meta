@@ -128,12 +128,13 @@ type cachedStats struct {
 
 // Store manages profiles and their current selection.
 type ProfileStore struct {
-	mu         sync.RWMutex
-	index      string
-	dir        string
-	profiles   []Profile
-	current    string
-	statsCache map[string]cachedStats
+	mu             sync.RWMutex
+	index          string
+	dir            string
+	profiles       []Profile
+	current        string
+	statsCache     map[string]cachedStats
+	recoveryNotice string
 }
 
 // LoadProfiles opens the profile index, installing a sample on first run.
@@ -145,14 +146,33 @@ func LoadProfiles(indexPath, dir string) (*ProfileStore, error) {
 		var idx profileIndex
 		if err := json.Unmarshal(data, &idx); err != nil {
 			ts := time.Now().Format("20060102-150405")
-			backup := indexPath + ".corrupt-" + ts
+			backup := uniqueCorruptPath(indexPath + ".corrupt-" + ts)
 			if rerr := os.Rename(indexPath, backup); rerr == nil {
 				log.Printf("订阅索引文件损坏，已备份至 %s 并重建：%v", backup, err)
 			} else {
 				log.Printf("订阅索引文件损坏（备份失败：%v），将重建：%v", rerr, err)
+				backup = ""
 			}
-			if quarantine := quarantineOrphanProfiles(dir, ts); quarantine != "" {
-				log.Printf("原配置 YAML 已隔离至 %s，可结合 %s 手动恢复", quarantine, backup)
+			quarantine, failed := quarantineOrphanProfiles(dir, ts)
+			switch {
+			case quarantine != "" && failed > 0:
+				if backup != "" {
+					log.Printf("部分原配置 YAML 已隔离至 %s（另有 %d 个文件保留在原目录），可结合 %s 手动恢复", quarantine, failed, backup)
+				} else {
+					log.Printf("部分原配置 YAML 已隔离至 %s（另有 %d 个文件保留在原目录）", quarantine, failed)
+				}
+				s.recoveryNotice = fmt.Sprintf("订阅索引损坏并已重建；部分原配置 YAML 已隔离至 %s（另有 %d 个文件未能移动）", quarantine, failed)
+			case quarantine != "":
+				if backup != "" {
+					log.Printf("原配置 YAML 已隔离至 %s，可结合 %s 手动恢复", quarantine, backup)
+				} else {
+					log.Printf("原配置 YAML 已隔离至 %s，可据此手动恢复", quarantine)
+				}
+				s.recoveryNotice = fmt.Sprintf("订阅索引损坏并已重建；原配置 YAML 已隔离至 %s", quarantine)
+			case failed > 0:
+				s.recoveryNotice = formatRecoveryNotice(fmt.Sprintf("订阅索引损坏并已重建（%d 个原配置 YAML 未能隔离）", failed), backup)
+			default:
+				s.recoveryNotice = formatRecoveryNotice("订阅索引损坏并已重建", backup)
 			}
 		} else {
 			existed = true
@@ -196,16 +216,25 @@ func LoadProfiles(indexPath, dir string) (*ProfileStore, error) {
 	}
 	if migrated {
 		if err := s.saveLocked(); err != nil {
-			return nil, err
+			log.Printf("订阅索引格式迁移写入失败（将在下次可写时完成迁移）：%v", err)
 		}
 	}
 	return s, nil
 }
 
-func quarantineOrphanProfiles(dir, ts string) string {
+// TakeRecoveryNotice returns and clears any startup profile recovery warning.
+func (s *ProfileStore) TakeRecoveryNotice() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	msg := s.recoveryNotice
+	s.recoveryNotice = ""
+	return msg
+}
+
+func quarantineOrphanProfiles(dir, ts string) (string, int) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ""
+		return "", 0
 	}
 	var yamlFiles []string
 	for _, ent := range entries {
@@ -215,23 +244,26 @@ func quarantineOrphanProfiles(dir, ts string) string {
 		yamlFiles = append(yamlFiles, ent.Name())
 	}
 	if len(yamlFiles) == 0 {
-		return ""
+		return "", 0
 	}
-	qdir := filepath.Join(dir, "corrupt-orphans-"+ts)
+	qdir := uniqueCorruptPath(filepath.Join(dir, "corrupt-orphans-"+ts))
 	if err := os.MkdirAll(qdir, 0o700); err != nil {
-		return ""
+		return "", len(yamlFiles)
 	}
 	moved := 0
+	failed := 0
 	for _, name := range yamlFiles {
 		if err := os.Rename(filepath.Join(dir, name), filepath.Join(qdir, name)); err == nil {
 			moved++
+		} else {
+			failed++
 		}
 	}
 	if moved == 0 {
 		_ = os.Remove(qdir)
-		return ""
+		return "", failed
 	}
-	return qdir
+	return qdir, failed
 }
 
 // All returns profiles sorted by order.

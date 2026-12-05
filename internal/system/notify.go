@@ -18,7 +18,7 @@ func Notify(title, body string) {
 	if _, err := exec.LookPath("notify-send"); err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	args := []string{"-a", "Kitten Meta", "-i", "kitten-meta", title}
 	if body != "" {

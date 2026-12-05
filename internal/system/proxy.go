@@ -5,6 +5,7 @@ package system
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,22 +44,35 @@ type proxyEndpoint struct {
 }
 
 type envBackup struct {
-	Values  map[string]string `json:"values"`
-	Present map[string]bool   `json:"present"`
-	Written map[string]string `json:"written,omitempty"`
-	SavedAt int64             `json:"saved_at"`
+	Values          map[string]string `json:"values"`
+	Present         map[string]bool   `json:"present"`
+	Written         map[string]string `json:"written,omitempty"`
+	PrevWritten     map[string]string `json:"prev_written,omitempty"`
+	Channels        map[string]bool   `json:"channels,omitempty"`
+	PendingChannels map[string]bool   `json:"pending_channels,omitempty"`
+	SavedAt         int64             `json:"saved_at"`
 }
+
+const (
+	envChannelDBus    = "dbus"
+	envChannelSystemd = "systemd"
+)
 
 var proxyEnvKeys = []string{"http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
 
+// SessionSyncWarningPrefix marks messages that report an incomplete live
+// session environment update. Front-ends should surface these as warnings.
+const SessionSyncWarningPrefix = "警告："
+
 // SystemProxy toggles the desktop HTTP/SOCKS proxy.
 type SystemProxy struct {
-	paths      paths.Paths
-	detectOnce sync.Once
-	backendMu  sync.RWMutex
-	backend    ProxyBackend
-	runCmd     func(ctx context.Context, name string, args ...string) ([]byte, error)
-	lookPath   func(file string) (string, error)
+	paths          paths.Paths
+	detectOnce     sync.Once
+	backendMu      sync.RWMutex
+	backend        ProxyBackend
+	disableEnvSync bool
+	runCmd         func(ctx context.Context, name string, args ...string) ([]byte, error)
+	lookPath       func(file string) (string, error)
 }
 
 // NewSystemProxy creates a desktop proxy controller and probes the backend
@@ -74,10 +88,11 @@ func NewSystemProxy(p paths.Paths) *SystemProxy {
 // command probing disabled, suitable for isolated unit tests.
 func NewEnvSystemProxy(p paths.Paths) *SystemProxy {
 	sp := &SystemProxy{
-		paths:    p,
-		backend:  BackendEnv,
-		lookPath: func(string) (string, error) { return "", os.ErrNotExist },
-		runCmd:   func(context.Context, string, ...string) ([]byte, error) { return nil, os.ErrNotExist },
+		paths:          p,
+		backend:        BackendEnv,
+		disableEnvSync: true,
+		lookPath:       func(string) (string, error) { return "", os.ErrNotExist },
+		runCmd:         func(context.Context, string, ...string) ([]byte, error) { return nil, os.ErrNotExist },
 	}
 	sp.detectOnce.Do(func() {})
 	return sp
@@ -157,7 +172,7 @@ func containsAny(s string, needles ...string) bool {
 }
 
 func (s *SystemProxy) gsettings(args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := s.execOutput(ctx, "gsettings", args...)
 	if err != nil {
@@ -196,6 +211,17 @@ func (s *SystemProxy) IsEnabled(port int) bool {
 	return (gvariantString(host) == "127.0.0.1" || gvariantString(host) == "localhost") && p == port
 }
 
+// NeedsCleanup reports whether a previous proxy operation left a backup that
+// still needs to be restored, even if the active proxy file is already gone.
+func (s *SystemProxy) NeedsCleanup() bool {
+	if s.ensureBackend() == BackendEnv {
+		_, err := os.Stat(s.envBackupPath())
+		return err == nil
+	}
+	_, err := os.Stat(s.backupPath())
+	return err == nil
+}
+
 // Apply points the desktop proxy at 127.0.0.1:port.
 func (s *SystemProxy) Apply(port int) (string, error) {
 	if port < 1 || port > 65535 {
@@ -207,16 +233,22 @@ func (s *SystemProxy) Apply(port int) (string, error) {
 	if err := s.backup(); err != nil {
 		return "", err
 	}
+	failApply := func(err error) (string, error) {
+		if _, rerr := s.restoreBackup(); rerr != nil {
+			return "", fmt.Errorf("%w；回滚原系统代理失败：%v", err, rerr)
+		}
+		return "", err
+	}
 	for _, kind := range []string{"http", "https", "socks"} {
 		if _, err := s.gsettings("set", "org.gnome.system.proxy."+kind, "host", "127.0.0.1"); err != nil {
-			return "", fmt.Errorf("写入 %s 代理主机失败：%w", kind, err)
+			return failApply(fmt.Errorf("写入 %s 代理主机失败：%w", kind, err))
 		}
 		if _, err := s.gsettings("set", "org.gnome.system.proxy."+kind, "port", strconv.Itoa(port)); err != nil {
-			return "", fmt.Errorf("写入 %s 代理端口失败：%w", kind, err)
+			return failApply(fmt.Errorf("写入 %s 代理端口失败：%w", kind, err))
 		}
 	}
 	if _, err := s.gsettings("set", "org.gnome.system.proxy", "mode", "manual"); err != nil {
-		return "", fmt.Errorf("切换系统代理模式失败：%w", err)
+		return failApply(fmt.Errorf("切换系统代理模式失败：%w", err))
 	}
 	return fmt.Sprintf("系统代理已指向 127.0.0.1:%d", port), nil
 }
@@ -370,11 +402,34 @@ func (s *SystemProxy) readSystemdEnv() (map[string]string, bool) {
 	return res, true
 }
 
-func (s *SystemProxy) readEnvFileValues() map[string]string {
-	data, err := os.ReadFile(s.envFile())
-	if err != nil {
+// envFileSnapshot captures a file's bytes so a failed apply can restore it.
+type envFileSnapshot struct {
+	data    []byte
+	existed bool
+}
+
+func readFileSnapshot(path string) (envFileSnapshot, error) {
+	data, err := os.ReadFile(path)
+	if err == nil {
+		return envFileSnapshot{data: data, existed: true}, nil
+	}
+	if os.IsNotExist(err) {
+		return envFileSnapshot{}, nil
+	}
+	return envFileSnapshot{}, err
+}
+
+func restoreFileSnapshot(path string, snap envFileSnapshot) error {
+	if !snap.existed {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		return nil
 	}
+	return atomicfile.WriteFile(path, snap.data, 0o600)
+}
+
+func envValuesFromData(data []byte) map[string]string {
 	res := map[string]string{}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
@@ -388,16 +443,148 @@ func (s *SystemProxy) readEnvFileValues() map[string]string {
 	return res
 }
 
+func parseEnvBackup(data []byte) (envBackup, bool) {
+	var b envBackup
+	if err := json.Unmarshal(data, &b); err != nil || b.Present == nil {
+		return envBackup{}, false
+	}
+	return b, true
+}
+
+func envRestoreActions(b envBackup) (map[string]string, []string) {
+	restore := map[string]string{}
+	var unset []string
+	for _, k := range proxyEnvKeys {
+		if b.Present[k] {
+			restore[k] = b.Values[k]
+		} else {
+			unset = append(unset, k)
+		}
+	}
+	return restore, unset
+}
+
+func envUndoActions(previousEnv envFileSnapshot, previousBackup envBackup, previousBackupOK bool, prepared envBackup) (map[string]string, []string) {
+	oldValues := map[string]string{}
+	if previousEnv.existed {
+		oldValues = envValuesFromData(previousEnv.data)
+	}
+	restore := map[string]string{}
+	var unset []string
+	baseRestore, baseUnset := envRestoreActions(prepared)
+	if previousBackupOK {
+		baseRestore, baseUnset = envRestoreActions(previousBackup)
+	}
+	unsetSet := map[string]bool{}
+	for _, k := range baseUnset {
+		unsetSet[k] = true
+	}
+	for _, k := range proxyEnvKeys {
+		if v, ok := oldValues[k]; ok {
+			restore[k] = v
+			continue
+		}
+		if unsetSet[k] {
+			unset = append(unset, k)
+			continue
+		}
+		if v, ok := baseRestore[k]; ok {
+			restore[k] = v
+		}
+	}
+	return restore, unset
+}
+
+func restoreEnvApplyFiles(envPath, backupPath string, prevEnv, prevBackup envFileSnapshot) error {
+	if err := restoreFileSnapshot(backupPath, prevBackup); err != nil {
+		return err
+	}
+	return restoreFileSnapshot(envPath, prevEnv)
+}
+
+func (s *SystemProxy) readEnvFileValues() map[string]string {
+	data, err := os.ReadFile(s.envFile())
+	if err != nil {
+		return nil
+	}
+	return envValuesFromData(data)
+}
+
+func writeEnvBackup(path string, b envBackup) error {
+	data, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicfile.WriteFile(path, append(data, '\n'), 0o600)
+}
+
+func mergeChannelMaps(a, b map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(a)+len(b))
+	for k, v := range a {
+		if v {
+			out[k] = true
+		}
+	}
+	for k, v := range b {
+		if v {
+			out[k] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func remainingChannels(expected, cleaned map[string]bool) map[string]bool {
+	if len(expected) == 0 {
+		return nil
+	}
+	var rem map[string]bool
+	for ch, active := range expected {
+		if !active || cleaned[ch] {
+			continue
+		}
+		if rem == nil {
+			rem = make(map[string]bool)
+		}
+		rem[ch] = true
+	}
+	return rem
+}
+
+func matchesKittenWritten(cur string, b envBackup, key string) bool {
+	if expected, wrote := b.Written[key]; wrote && cur == expected {
+		return true
+	}
+	if prev, wrote := b.PrevWritten[key]; wrote && cur == prev {
+		return true
+	}
+	return false
+}
+
+func hasTrackedWrittenKey(b envBackup, key string) bool {
+	if _, ok := b.Written[key]; ok {
+		return true
+	}
+	if _, ok := b.PrevWritten[key]; ok {
+		return true
+	}
+	return false
+}
+
 func (s *SystemProxy) backupEnv(written map[string]string) error {
 	path := s.envBackupPath()
 	var b envBackup
-	if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &b) == nil && b.Present != nil {
-		b.Written = written
-		data, err := json.MarshalIndent(b, "", "  ")
-		if err != nil {
-			return err
+	if data, err := os.ReadFile(path); err == nil {
+		if parsed, ok := parseEnvBackup(data); ok {
+			b = parsed
+			if len(parsed.Written) > 0 {
+				b.PrevWritten = parsed.Written
+			}
+			b.Written = written
+			return writeEnvBackup(path, b)
 		}
-		return atomicfile.WriteFile(path, append(data, '\n'), 0o600)
 	}
 	b = envBackup{
 		Values:  map[string]string{},
@@ -423,46 +610,112 @@ func (s *SystemProxy) backupEnv(written map[string]string) error {
 		}
 		b.Present[k] = false
 	}
-	data, err := json.MarshalIndent(b, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicfile.WriteFile(path, append(data, '\n'), 0o600)
+	return writeEnvBackup(path, b)
 }
 
 func (s *SystemProxy) applyEnv(port int) (string, error) {
 	values := envProxyValues(port)
+	envPath := s.envFile()
+	backupPath := s.envBackupPath()
+
+	prevEnv, err := readFileSnapshot(envPath)
+	if err != nil {
+		return "", fmt.Errorf("读取代理环境文件失败：%w", err)
+	}
+	prevBackupSnap, err := readFileSnapshot(backupPath)
+	if err != nil {
+		return "", fmt.Errorf("读取代理备份失败：%w", err)
+	}
+	prevBackup, prevBackupOK := parseEnvBackup(prevBackupSnap.data)
+
 	if err := s.backupEnv(values); err != nil {
 		return "", fmt.Errorf("备份代理环境变量失败：%w", err)
 	}
+	preparedData, err := os.ReadFile(backupPath)
+	if err != nil {
+		_ = restoreEnvApplyFiles(envPath, backupPath, prevEnv, prevBackupSnap)
+		return "", fmt.Errorf("读取代理备份失败：%w", err)
+	}
+	prepared, ok := parseEnvBackup(preparedData)
+	if !ok {
+		_ = restoreEnvApplyFiles(envPath, backupPath, prevEnv, prevBackupSnap)
+		return "", errors.New("代理备份格式无效")
+	}
+
 	var b strings.Builder
 	b.WriteString("# 由 Kitten Meta 写入；关闭系统代理时会删除此文件。\n")
 	for _, key := range proxyEnvKeys {
 		fmt.Fprintf(&b, "%s=%s\n", key, values[key])
 	}
-	if err := atomicfile.WriteFile(s.envFile(), []byte(b.String()), 0o600); err != nil {
+	if err := atomicfile.WriteFile(envPath, []byte(b.String()), 0o600); err != nil {
+		if rerr := restoreEnvApplyFiles(envPath, backupPath, prevEnv, prevBackupSnap); rerr != nil {
+			return "", fmt.Errorf("写入代理环境变量失败：%w（恢复原文件失败：%v）", err, rerr)
+		}
 		return "", fmt.Errorf("写入代理环境变量失败：%w", err)
 	}
-	_ = s.publishEnvChanges(values, nil)
-	return "系统代理已写入会话环境，新启动的应用生效", nil
+
+	ranChannels, pubErr := s.publishEnvChanges(values, nil, nil)
+	synced := len(ranChannels) > 0
+	if pubErr == nil {
+		prepared.Channels = mergeChannelMaps(prevBackup.Channels, ranChannels)
+		prepared.PendingChannels = nil
+		prepared.PrevWritten = nil
+		if werr := writeEnvBackup(backupPath, prepared); werr != nil {
+			// Best effort: env file and session are already updated.
+		}
+		if !synced {
+			return SessionSyncWarningPrefix + "系统代理已写入 environment.d 配置（当前无可用会话同步工具，新会话生效）", nil
+		}
+		return "系统代理已写入会话环境，新启动的应用生效", nil
+	}
+
+	// The publish step may have partially updated the live session before
+	// failing. Undo it before restoring the previous local files.
+	var cleanupErr error
+	var undoRan map[string]bool
+	if synced {
+		restoreValues, unsetKeys := envUndoActions(prevEnv, prevBackup, prevBackupOK, prepared)
+		undoRan, cleanupErr = s.publishEnvChanges(restoreValues, unsetKeys, nil)
+		if cleanupErr == nil && len(undoRan) == 0 {
+			cleanupErr = errors.New("无可用会话同步工具，无法回滚会话环境")
+		}
+	}
+	if cleanupErr != nil {
+		// Keep the new backup: record all channels that might still hold Kitten
+		// Meta state and retain PrevWritten so a subsequent Disable cleans up.
+		prepared.Channels = mergeChannelMaps(prevBackup.Channels, ranChannels)
+		if prevBackupOK {
+			// Undo only restored the previous proxy values (e.g. old port), so every
+			// active channel still needs full cleanup back to the original baseline.
+			prepared.PendingChannels = nil
+		} else {
+			prepared.PendingChannels = remainingChannels(prepared.Channels, undoRan)
+		}
+		_ = writeEnvBackup(backupPath, prepared)
+		_ = os.Remove(envPath)
+		return "", fmt.Errorf("%w；会话环境可能未完全回滚：%v", pubErr, cleanupErr)
+	}
+	if rerr := restoreEnvApplyFiles(envPath, backupPath, prevEnv, prevBackupSnap); rerr != nil {
+		_ = os.Remove(envPath)
+		return "", fmt.Errorf("%w；恢复原代理文件失败：%v", pubErr, rerr)
+	}
+	return "", pubErr
 }
 
 func (s *SystemProxy) disableEnv() (string, error) {
 	fileWritten := s.readEnvFileValues()
 	sysEnv, hasSys := s.readSystemdEnv()
 	if data, err := os.ReadFile(s.envBackupPath()); err == nil {
-		var b envBackup
-		if json.Unmarshal(data, &b) == nil && b.Present != nil {
+		if b, ok := parseEnvBackup(data); ok {
+			checkSystemdEdits := hasSys && (len(b.PendingChannels) == 0 || b.PendingChannels[envChannelSystemd])
 			restore := map[string]string{}
 			var unset []string
 			for _, k := range proxyEnvKeys {
-				if hasSys {
-					if expected, wrote := b.Written[k]; wrote {
-						// Do not overwrite or unset variables manually modified by the user
-						// while Kitten Meta proxy was active.
-						if cur, exists := sysEnv[k]; exists && cur != expected {
-							continue
-						}
+				if checkSystemdEdits && hasTrackedWrittenKey(b, k) {
+					// Do not overwrite or unset variables manually modified by the user
+					// while Kitten Meta proxy was active.
+					if cur, exists := sysEnv[k]; exists && !matchesKittenWritten(cur, b, k) {
+						continue
 					}
 				}
 				if b.Present[k] {
@@ -471,11 +724,29 @@ func (s *SystemProxy) disableEnv() (string, error) {
 					unset = append(unset, k)
 				}
 			}
-			if err := s.publishEnvChanges(restore, unset); err != nil {
+			actions := len(restore) > 0 || len(unset) > 0
+			targetChannels := b.PendingChannels
+			ranChannels, err := s.publishEnvChanges(restore, unset, targetChannels)
+			if err != nil {
 				return "", err
 			}
 			if err := os.Remove(s.envFile()); err != nil && !os.IsNotExist(err) {
 				return "", fmt.Errorf("移除代理环境变量失败：%w", err)
+			}
+			synced := len(ranChannels) > 0
+			if !synced && actions {
+				// Keep the backup so a later disable with working session tools
+				// can still clean up variables that may have been written.
+				return SessionSyncWarningPrefix + "系统代理已关闭（已移除环境配置文件；当前无可用会话同步工具，未确认会话环境已清理；可稍后再次关闭以重试）", nil
+			}
+			expectedChannels := targetChannels
+			if len(expectedChannels) == 0 {
+				expectedChannels = b.Channels
+			}
+			if rem := remainingChannels(expectedChannels, ranChannels); len(rem) > 0 && actions {
+				b.PendingChannels = rem
+				_ = writeEnvBackup(s.envBackupPath(), b)
+				return SessionSyncWarningPrefix + "系统代理已关闭（已移除环境配置文件；部分会话环境未确认清理，可稍后再次关闭以重试）", nil
 			}
 			_ = os.Remove(s.envBackupPath())
 			if len(restore) > 0 {
@@ -486,6 +757,7 @@ func (s *SystemProxy) disableEnv() (string, error) {
 		_ = os.Remove(s.envBackupPath())
 	}
 	// Fallback without backup: only unset variables still matching values written by Kitten Meta.
+	synced := false
 	if len(fileWritten) > 0 {
 		var unset []string
 		for _, k := range proxyEnvKeys {
@@ -501,19 +773,31 @@ func (s *SystemProxy) disableEnv() (string, error) {
 				unset = append(unset, k)
 			}
 		}
-		if err := s.publishEnvChanges(nil, unset); err != nil {
+		ranChannels, err := s.publishEnvChanges(nil, unset, nil)
+		if err != nil {
 			return "", err
 		}
+		synced = len(ranChannels) > 0
 	}
 	if err := os.Remove(s.envFile()); err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("移除代理环境变量失败：%w", err)
 	}
+	if len(fileWritten) > 0 && !synced {
+		return SessionSyncWarningPrefix + "系统代理已关闭（已移除环境配置文件；当前无可用会话同步工具）", nil
+	}
 	return "系统代理已关闭", nil
 }
 
-func (s *SystemProxy) publishEnvChanges(setValues map[string]string, unsetKeys []string) error {
+func (s *SystemProxy) publishEnvChanges(setValues map[string]string, unsetKeys []string, channels map[string]bool) (map[string]bool, error) {
 	var firstErr error
-	record := func(err error) {
+	ranChannels := map[string]bool{}
+	wantChannel := func(ch string) bool {
+		return len(channels) == 0 || channels[ch]
+	}
+	record := func(ch string, ran bool, err error) {
+		if ran {
+			ranChannels[ch] = true
+		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -528,34 +812,49 @@ func (s *SystemProxy) publishEnvChanges(setValues map[string]string, unsetKeys [
 		for _, k := range keys {
 			pairs = append(pairs, k+"="+setValues[k])
 		}
-		record(s.runEnvTool("dbus-update-activation-environment", pairs...))
-		record(s.runEnvTool("systemctl", append([]string{"--user", "set-environment"}, pairs...)...))
+		if wantChannel(envChannelDBus) {
+			ran, err := s.runEnvTool("dbus-update-activation-environment", pairs...)
+			record(envChannelDBus, ran, err)
+		}
+		if wantChannel(envChannelSystemd) {
+			ran, err := s.runEnvTool("systemctl", append([]string{"--user", "set-environment"}, pairs...)...)
+			record(envChannelSystemd, ran, err)
+		}
 	}
 	if len(unsetKeys) > 0 {
 		keys := append([]string(nil), unsetKeys...)
 		sort.Strings(keys)
 		// systemd expects names only; D-Bus activation has no unset operation, so clear values there.
-		record(s.runEnvTool("systemctl", append([]string{"--user", "unset-environment"}, keys...)...))
-		empty := make([]string, 0, len(keys))
-		for _, k := range keys {
-			empty = append(empty, k+"=")
+		if wantChannel(envChannelSystemd) {
+			ran, err := s.runEnvTool("systemctl", append([]string{"--user", "unset-environment"}, keys...)...)
+			record(envChannelSystemd, ran, err)
 		}
-		record(s.runEnvTool("dbus-update-activation-environment", empty...))
+		if wantChannel(envChannelDBus) {
+			empty := make([]string, 0, len(keys))
+			for _, k := range keys {
+				empty = append(empty, k+"=")
+			}
+			ran, err := s.runEnvTool("dbus-update-activation-environment", empty...)
+			record(envChannelDBus, ran, err)
+		}
 	}
-	return firstErr
+	return ranChannels, firstErr
 }
 
-func (s *SystemProxy) runEnvTool(name string, args ...string) error {
+func (s *SystemProxy) runEnvTool(name string, args ...string) (bool, error) {
+	if s.disableEnvSync {
+		return false, nil
+	}
 	if s.runCmd == nil {
 		if _, err := s.lookup(name); err != nil {
-			return nil
+			return false, nil
 		}
 		if name == "dbus-update-activation-environment" && os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
-			return nil
+			return false, nil
 		}
 		if name == "systemctl" {
 			if _, ok := s.readSystemdEnv(); !ok {
-				return nil
+				return false, nil
 			}
 		}
 	}
@@ -565,9 +864,9 @@ func (s *SystemProxy) runEnvTool(name string, args ...string) error {
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
-			return fmt.Errorf("更新会话代理环境变量失败（%s）：%v: %s", name, err, msg)
+			return false, fmt.Errorf("更新会话代理环境变量失败（%s）：%v: %s", name, err, msg)
 		}
-		return fmt.Errorf("更新会话代理环境变量失败（%s）：%w", name, err)
+		return false, fmt.Errorf("更新会话代理环境变量失败（%s）：%w", name, err)
 	}
-	return nil
+	return true, nil
 }

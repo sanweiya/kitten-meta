@@ -288,6 +288,12 @@ func WaitForServer(path string) bool {
 
 // SendCommand connects briefly and sends a command without waiting for state.
 func SendCommand(ctx context.Context, path, command string, args map[string]any) error {
+	return CallCommand(ctx, path, command, args, nil)
+}
+
+// CallCommand connects briefly without claiming a TUI role, invokes command, and
+// decodes its JSON result into out if out is non-nil.
+func CallCommand(ctx context.Context, path, command string, args map[string]any, out any) error {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
@@ -303,6 +309,7 @@ func SendCommand(ctx context.Context, path, command string, args map[string]any)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 8192), 4<<20)
 	for scanner.Scan() {
 		var env Envelope
 		if json.Unmarshal(scanner.Bytes(), &env) != nil {
@@ -312,8 +319,16 @@ func SendCommand(ctx context.Context, path, command string, args map[string]any)
 			if env.Error != "" {
 				return errors.New(env.Error)
 			}
+			if out != nil && len(env.Result) > 0 && string(env.Result) != "null" {
+				if err := json.Unmarshal(env.Result, out); err != nil {
+					return fmt.Errorf("解析后台服务响应失败：%w", err)
+				}
+			}
 			return nil
 		}
 	}
-	return nil
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return errors.New("后台服务未返回响应")
 }

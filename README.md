@@ -211,15 +211,16 @@ kitten-meta
 
 $XDG_RUNTIME_DIR/kitten-meta/   # 若未设置则回退到 /tmp/kitten-meta-<uid>（0700，属主须为当前 UID）
 ├── control.sock        # 后台服务 Unix socket（可用 --socket / KITTEN_META_SOCKET 指定）
-├── control.sock.daemon.lock  # 后台服务按 socket 隔离的实例锁
-├── control.sock.lock   # IPC server 并发锁
-├── tui.lock            # TUI 单实例文件锁
+├── control.sock.lock   # IPC server 并发锁（<socket>.lock）
+├── tui.lock            # TUI 单实例文件锁（自定义 socket 时为 <socket>.tui.lock）
 ├── daemon.pid          # 后台服务 PID
 ├── config.yaml         # 生成的运行时 mihomo 配置（0600）
 └── core.pid            # 内核 PID
 ```
 
-可通过环境变量覆盖目录或二进制路径：`KITTEN_META_HOME`、`KITTEN_META_CONFIG`、`KITTEN_META_RUNTIME`、`KITTEN_META_SOCKET`、`KITTEN_META_TRAY`。
+后台实例锁位于 `$XDG_RUNTIME_DIR/kitten-meta-locks/`（未设置 `XDG_RUNTIME_DIR` 时为 `/tmp/kitten-meta-locks-<uid>/`，0700），分别按 `KITTEN_META_HOME`、`KITTEN_META_CONFIG`、`KITTEN_META_RUNTIME` 三个目录加锁；任一目录被其他实例共享都会拒绝启动，避免共享 `settings.json`、`profiles.json`、`config.yaml` 与轮转日志。
+
+可通过环境变量覆盖目录或二进制路径：`KITTEN_META_HOME`、`KITTEN_META_CONFIG`、`KITTEN_META_RUNTIME`、`KITTEN_META_SOCKET`、`KITTEN_META_TRAY`。如需同时运行多个后台实例，必须分别设置独立的 `KITTEN_META_HOME`、`KITTEN_META_CONFIG` 与 `KITTEN_META_RUNTIME`；系统代理、autostart 等桌面级资源仍是全局状态，建议只让一个实例接管系统代理。
 
 ---
 

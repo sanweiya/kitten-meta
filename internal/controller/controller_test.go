@@ -313,3 +313,117 @@ esac
 		t.Fatal("SystemProxyPreference was cleared despite proxy remaining active")
 	}
 }
+
+func TestSetSystemProxySurfacesSettingsSaveFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only test skipped as root")
+	}
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "cfg")
+	stateDir := filepath.Join(dir, "state")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg-cfg"))
+
+	p := paths.Paths{
+		Data:       dir,
+		Config:     cfgDir,
+		Profiles:   filepath.Join(dir, "profiles"),
+		Settings:   filepath.Join(cfgDir, "settings.json"),
+		ProfileIdx: filepath.Join(cfgDir, "profiles.json"),
+		State:      stateDir,
+	}
+	st, err := config.LoadSettings(p.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := config.LoadProfiles(p.ProfileIdx, p.Profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{
+		paths:       p,
+		settings:    st,
+		profiles:    profiles,
+		core:        core.New(p, st),
+		systemProxy: system.NewEnvSystemProxy(p),
+		state:       StateRunning,
+		events:      make(chan Event, 32),
+	}
+
+	if err := os.Chmod(cfgDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(cfgDir, 0o755) }()
+
+	err = c.SetSystemProxy(true)
+	if err == nil || !strings.Contains(err.Error(), "保存设置失败") {
+		t.Fatalf("expected settings save failure error, got %v", err)
+	}
+	if !c.Snapshot().SystemProxy {
+		t.Fatal("proxyActive should reflect applied system proxy even when settings write fails")
+	}
+	if c.Settings().SystemProxyPreference {
+		t.Fatal("SystemProxyPreference should stay rolled back in memory when write fails")
+	}
+}
+
+func TestSetSystemProxySurfacesSkippedSessionSync(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg-cfg"))
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+
+	p := paths.Paths{
+		Data:       dir,
+		Config:     filepath.Join(dir, "cfg"),
+		Profiles:   filepath.Join(dir, "profiles"),
+		Settings:   filepath.Join(dir, "cfg", "settings.json"),
+		ProfileIdx: filepath.Join(dir, "cfg", "profiles.json"),
+		State:      filepath.Join(dir, "state"),
+	}
+	if err := os.MkdirAll(p.Config, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p.State, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := config.LoadSettings(p.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := config.LoadProfiles(p.ProfileIdx, p.Profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{
+		paths:       p,
+		settings:    st,
+		profiles:    profiles,
+		core:        core.New(p, st),
+		systemProxy: system.NewEnvSystemProxy(p),
+		state:       StateRunning,
+		events:      make(chan Event, 32),
+	}
+
+	if err := c.SetSystemProxy(true); err != nil {
+		t.Fatal(err)
+	}
+	warned := false
+	for len(c.events) > 0 {
+		ev := <-c.events
+		if ev.Type != EventToast {
+			continue
+		}
+		if toast, ok := ev.Data.(Toast); ok && toast.Level == "warn" && strings.Contains(toast.Text, "无可用会话同步工具") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatal("expected a warn toast for skipped session sync")
+	}
+}
