@@ -77,10 +77,11 @@ type Controller struct {
 	proxyActive   bool
 	proxyOpGen    uint64
 
-	events       chan Event
-	loopCancel   context.CancelFunc
-	loopDone     chan struct{}
-	tuiConnected atomic.Bool
+	events          chan Event
+	loopCancel      context.CancelFunc
+	loopDone        chan struct{}
+	tuiConnected    atomic.Bool
+	pendingWarnings []string
 
 	lastAutoUpdate time.Time
 }
@@ -111,21 +112,24 @@ func New(p paths.Paths, settings *config.SettingsStore, profiles *config.Profile
 }
 
 func (c *Controller) syncInitialSystemProxy() {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
 	c.mu.RLock()
-	if c.shuttingDown || c.proxyOpGen != 0 {
-		c.mu.RUnlock()
+	genBefore := c.proxyOpGen
+	shutting := c.shuttingDown
+	c.mu.RUnlock()
+	if shutting || genBefore != 0 {
 		return
 	}
-	c.mu.RUnlock()
 
 	s := c.settings.Snapshot()
 	prevBackend := c.systemProxy.Backend()
+	// Probe outside opMu so slow D-Bus/gsettings checks never block Start/Stop/SetSystemProxy.
 	active := c.systemProxy.IsEnabled(s.MixedPort)
 
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	curSettings := c.settings.Snapshot()
 	c.mu.Lock()
-	if c.shuttingDown || c.proxyOpGen != 0 {
+	if c.shuttingDown || c.proxyOpGen != genBefore || curSettings.MixedPort != s.MixedPort {
 		c.mu.Unlock()
 		return
 	}
@@ -133,14 +137,32 @@ func (c *Controller) syncInitialSystemProxy() {
 	c.proxyActive = active
 	c.mu.Unlock()
 
-	if active && !s.SystemProxyPreference {
-		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true })
-		changed = true
+	if active && !curSettings.SystemProxyPreference {
+		if err := c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true }); err != nil {
+			log.Printf("同步系统代理偏好失败：%v", err)
+		} else {
+			changed = true
+		}
 	}
 	if changed {
 		c.emit(EventSettings, c.Settings())
 		c.emit(EventState, c.Snapshot())
 	}
+}
+
+// AddWarning surfaces a startup/recovery warning immediately if a TUI is
+// attached, or queues it until the next TUI attaches.
+func (c *Controller) AddWarning(text string) {
+	if text == "" {
+		return
+	}
+	if c.tuiConnected.Load() {
+		c.toast("warn", text)
+		return
+	}
+	c.mu.Lock()
+	c.pendingWarnings = append(c.pendingWarnings, text)
+	c.mu.Unlock()
 }
 
 // Events returns the event stream. The channel is never closed.
@@ -151,11 +173,16 @@ func (c *Controller) Events() <-chan Event { return c.events }
 // are released to save CPU and memory.
 func (c *Controller) SetTUIConnected(connected bool) {
 	prev := c.tuiConnected.Swap(connected)
-	if connected && !prev && c.core != nil {
-		c.mu.RLock()
+	if connected && !prev {
+		c.mu.Lock()
+		warnings := c.pendingWarnings
+		c.pendingWarnings = nil
 		running := c.state == StateRunning
-		c.mu.RUnlock()
-		if running {
+		c.mu.Unlock()
+		for _, w := range warnings {
+			c.toast("warn", w)
+		}
+		if running && c.core != nil {
 			go c.pollConnections()
 			go c.pollNode()
 		}
@@ -181,6 +208,12 @@ func (c *Controller) emit(t EventType, data any) {
 
 func (c *Controller) toast(level, text string) {
 	c.emit(EventToast, Toast{Level: level, Text: text})
+}
+
+func (c *Controller) toastSessionSync(message string) {
+	if strings.HasPrefix(message, system.SessionSyncWarningPrefix) {
+		c.toast("warn", message)
+	}
 }
 
 func (c *Controller) setState(state State, errText string) {
@@ -477,7 +510,8 @@ func (c *Controller) startLocked(ctx context.Context) error {
 	go releaseUnusedMemory()
 
 	if s.SystemProxyPreference {
-		if _, err := c.systemProxy.Apply(s.MixedPort); err != nil {
+		msg, err := c.systemProxy.Apply(s.MixedPort)
+		if err != nil {
 			_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
 			c.mu.Lock()
 			c.proxyOpGen++
@@ -486,6 +520,7 @@ func (c *Controller) startLocked(ctx context.Context) error {
 			c.toast("error", "恢复系统代理失败："+err.Error())
 			c.emit(EventSettings, c.Settings())
 		} else {
+			c.toastSessionSync(msg)
 			c.mu.Lock()
 			c.proxyOpGen++
 			c.proxyActive = true
@@ -651,9 +686,11 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 				return err
 			}
 		}
-		_, err := c.systemProxy.Apply(s.MixedPort)
+		msg, err := c.systemProxy.Apply(s.MixedPort)
 		if err != nil {
-			_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
+			if serr := c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false }); serr != nil {
+				log.Printf("回滚系统代理偏好失败：%v", serr)
+			}
 			c.mu.Lock()
 			c.proxyOpGen++
 			c.proxyActive = false
@@ -662,13 +699,21 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 			c.emit(EventState, c.Snapshot())
 			return actionErr("%s", err)
 		}
-		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true })
+		setErr := c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true })
 		c.mu.Lock()
 		c.proxyOpGen++
 		c.proxyActive = true
 		c.mu.Unlock()
+		c.emit(EventSettings, c.Settings())
+		c.emit(EventState, c.Snapshot())
+		c.toastSessionSync(msg)
+		if setErr != nil {
+			log.Printf("保存系统代理偏好失败：%v", setErr)
+			return actionErr("系统代理已开启，但保存设置失败：%s", setErr)
+		}
+		return nil
 	} else {
-		_, err := c.systemProxy.Disable()
+		msg, err := c.systemProxy.Disable()
 		if err != nil {
 			active := c.systemProxy.IsEnabled(s.MixedPort)
 			c.mu.Lock()
@@ -676,21 +721,28 @@ func (c *Controller) SetSystemProxy(enabled bool) error {
 			c.proxyActive = active
 			c.mu.Unlock()
 			if !active {
-				_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
+				if serr := c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false }); serr != nil {
+					log.Printf("保存系统代理偏好失败：%v", serr)
+				}
 				c.emit(EventSettings, c.Settings())
 			}
 			c.emit(EventState, c.Snapshot())
 			return actionErr("%s", err)
 		}
-		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
+		setErr := c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = false })
 		c.mu.Lock()
 		c.proxyOpGen++
 		c.proxyActive = false
 		c.mu.Unlock()
+		c.emit(EventSettings, c.Settings())
+		c.emit(EventState, c.Snapshot())
+		c.toastSessionSync(msg)
+		if setErr != nil {
+			log.Printf("保存系统代理偏好失败：%v", setErr)
+			return actionErr("系统代理已关闭，但保存设置失败：%s", setErr)
+		}
+		return nil
 	}
-	c.emit(EventSettings, c.Settings())
-	c.emit(EventState, c.Snapshot())
-	return nil
 }
 
 // SetTUN toggles TUN mode and restarts the core when necessary. Enabling TUN
@@ -850,29 +902,34 @@ func (c *Controller) RefreshCoreInfo() {
 
 func (c *Controller) disableSystemProxy(notify bool) bool {
 	port := c.settings.Snapshot().MixedPort
-	if !c.systemProxy.IsEnabled(port) {
+	if !c.systemProxy.IsEnabled(port) && !c.systemProxy.NeedsCleanup() {
 		return false
 	}
-	if _, err := c.systemProxy.Disable(); err != nil {
+	msg, err := c.systemProxy.Disable()
+	if err != nil {
 		log.Printf("关闭系统代理失败：%v", err)
 		if notify {
 			c.toast("error", "关闭系统代理失败："+err.Error())
 		}
 		return c.systemProxy.IsEnabled(port)
 	}
+	if notify {
+		c.toastSessionSync(msg)
+	}
 	return false
 }
 
 func (c *Controller) onCoreExit(code int, err error) {
 	c.opMu.Lock()
-	defer c.opMu.Unlock()
 	c.mu.Lock()
 	if c.shuttingDown || c.state != StateRunning {
 		c.mu.Unlock()
+		c.opMu.Unlock()
 		return
 	}
 	c.mu.Unlock()
 	if c.core.Running() {
+		c.opMu.Unlock()
 		return
 	}
 	c.stopStreams()
@@ -895,6 +952,7 @@ func (c *Controller) onCoreExit(code int, err error) {
 	c.emit(EventState, c.Snapshot())
 	c.emit(EventSettings, c.Settings())
 	c.toast("error", msg)
+	c.opMu.Unlock()
 	system.Notify("Kitten Meta 内核已退出", "请检查日志或重新启动")
 }
 

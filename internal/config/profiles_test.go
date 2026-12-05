@@ -377,3 +377,100 @@ func TestSaveContentRollbackDeletesNewFileWhenPreviouslyMissing(t *testing.T) {
 		t.Fatalf("expected missing YAML rollback to remove newly created file, stat err=%v", err)
 	}
 }
+
+func TestLoadProfilesLegacyMigrationSucceedsWhenReadOnly(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only test skipped as root")
+	}
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id := "legacy1"
+	if err := os.WriteFile(filepath.Join(profDir, id+".yaml"), []byte(testProfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idxPath := filepath.Join(dir, "profiles.json")
+	legacyIdx := `{"version":1,"current":"legacy1","items":[{"id":"legacy1","name":"只读命名","kind":"remote","url":"http://127.0.0.1:1/sub","created_at":1,"updated_at":1,"order":0}]}`
+	if err := os.WriteFile(idxPath, []byte(legacyIdx), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }()
+
+	store, err := LoadProfiles(idxPath, profDir)
+	if err != nil {
+		t.Fatalf("legacy migration on read-only dir should not fail startup, got %v", err)
+	}
+	p, ok := store.Get(id)
+	if !ok || !p.CustomName || p.Name != "只读命名" {
+		t.Fatalf("expected in-memory legacy CustomName migration, got (%+v, %v)", p, ok)
+	}
+}
+
+func TestLoadProfilesSameSecondCorruptionDoesNotOverwriteQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	idx := filepath.Join(dir, "profiles.json")
+
+	for _, name := range []string{"first.yaml", "second.yaml"} {
+		if err := os.WriteFile(filepath.Join(profDir, name), []byte(testProfile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(idx, []byte("{bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := LoadProfiles(idx, profDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if notice := st.TakeRecoveryNotice(); notice == "" {
+			t.Fatalf("expected recovery notice for %s", name)
+		}
+	}
+	qdirs, err := filepath.Glob(filepath.Join(profDir, "corrupt-orphans-*"))
+	if err != nil || len(qdirs) != 2 {
+		t.Fatalf("expected two distinct quarantine directories in same-second recovery, got %v %v", qdirs, err)
+	}
+	firstSaved, err := filepath.Glob(filepath.Join(qdirs[0], "*.yaml"))
+	if err != nil || len(firstSaved) == 0 {
+		t.Fatalf("expected first quarantine to keep moved yaml, got %v %v", firstSaved, err)
+	}
+	secondSaved, err := filepath.Glob(filepath.Join(qdirs[1], "*.yaml"))
+	if err != nil || len(secondSaved) == 0 {
+		t.Fatalf("expected second quarantine to keep moved yaml, got %v %v", secondSaved, err)
+	}
+}
+
+func TestLoadProfilesReportsQuarantineFailureWithoutBlankPath(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod read-only test skipped as root")
+	}
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profiles")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, "orphan.yaml"), []byte(testProfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Make profiles directory read-only so quarantineOrphanProfiles cannot move orphan.yaml.
+	if err := os.Chmod(profDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(profDir, 0o755) }()
+
+	qdir, failed := quarantineOrphanProfiles(profDir, "20261205-210000")
+	if qdir != "" || failed != 1 {
+		t.Fatalf("expected empty quarantine dir and failed=1, got (%q, %d)", qdir, failed)
+	}
+	if notice := formatRecoveryNotice("订阅索引损坏并已重建", ""); strings.Contains(notice, "  ") || strings.Contains(notice, "至 ") {
+		t.Fatalf("empty backup path leaked into recovery notice: %q", notice)
+	}
+}

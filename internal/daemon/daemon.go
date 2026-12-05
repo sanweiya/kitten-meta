@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -59,27 +61,28 @@ func Run(opts Options) error {
 	}
 	_ = os.Setenv("KITTEN_META_SOCKET", p.Socket)
 
-	lock, err := acquireDaemonLock(p.DaemonLock)
+	locks, err := acquireDaemonLocks(p, p.Socket)
 	if err != nil {
 		if errors.Is(err, errDaemonLocked) {
 			return nil
 		}
 		return err
 	}
-	defer releaseDaemonLock(lock)
+	defer releaseDaemonLocks(locks)
 
 	if ipc.WaitForServer(p.Socket) {
 		// Autostart entries and desktop "open" actions may race with an
 		// already-running daemon; that is a successful no-op, not an error.
 		return nil
 	}
-	logWriter := setupLogging(p, opts.Debug)
-	if logWriter != nil {
-		defer func() {
-			log.SetOutput(os.Stderr)
-			_ = logWriter.Close()
-		}()
+	logWriter, err := setupLogging(p, opts.Debug)
+	if err != nil {
+		return fmt.Errorf("初始化后台日志失败：%w", err)
 	}
+	defer func() {
+		log.SetOutput(os.Stderr)
+		_ = logWriter.Close()
+	}()
 	settings, err := config.LoadSettings(p.Settings)
 	if err != nil {
 		return err
@@ -100,6 +103,14 @@ func Run(opts Options) error {
 	coreMgr := core.New(p, settings)
 	sysProxy := system.NewSystemProxy(p)
 	ctrl := controller.New(p, settings, profiles, coreMgr, sysProxy)
+	for _, notice := range []string{settings.TakeRecoveryNotice(), profiles.TakeRecoveryNotice()} {
+		if notice != "" {
+			ctrl.AddWarning(notice)
+			// Notifications can block on a slow desktop bus; they must not
+			// delay opening the control socket.
+			go system.Notify("Kitten Meta 配置已恢复默认", notice)
+		}
+	}
 
 	d := &Daemon{
 		paths:     p,
@@ -119,6 +130,9 @@ func Run(opts Options) error {
 	server.SetOnClientsChanged(func() {
 		ctrl.SetTUIConnected(server.HasRole("tui"))
 	})
+	// A TUI may have completed its handshake between NewServer and the
+	// callback registration above.
+	ctrl.SetTUIConnected(server.HasRole("tui"))
 	defer d.Shutdown()
 
 	_ = os.WriteFile(p.DaemonPID, []byte(strconv.Itoa(os.Getpid())), 0o600)
@@ -164,8 +178,82 @@ func Run(opts Options) error {
 
 var errDaemonLocked = errors.New("daemon already locked")
 
-func acquireDaemonLock(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+// daemonLockPaths returns one lock per shared mutable root. Any overlap in
+// data, config, or runtime roots must make two daemons conflict.
+func daemonLockPaths(p paths.Paths) []string {
+	seen := map[string]bool{}
+	add := func(root string) {
+		if root == "" {
+			return
+		}
+		seen[paths.DaemonLockForRoot(root)] = true
+	}
+	add(p.Data)
+	add(p.Config)
+	add(p.Runtime)
+	if p.DaemonLock != "" {
+		seen[p.DaemonLock] = true
+	}
+	out := make([]string, 0, len(seen))
+	for path := range seen {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func acquireDaemonLocks(p paths.Paths, socket string) ([]*os.File, error) {
+	if err := checkLegacyDaemonLocks(p); err != nil {
+		return nil, err
+	}
+	var locks []*os.File
+	for _, path := range daemonLockPaths(p) {
+		f, err := acquireDaemonLock(path, socket)
+		if err != nil {
+			releaseDaemonLocks(locks)
+			return nil, err
+		}
+		locks = append(locks, f)
+	}
+	return locks, nil
+}
+
+// checkLegacyDaemonLocks probes pre-existing lock files created by older daemon
+// builds without creating new files, preventing mixed-version instances from
+// sharing runtime/data/config directories during upgrades.
+func checkLegacyDaemonLocks(p paths.Paths) error {
+	seen := map[string]bool{}
+	var candidates []string
+	for _, path := range []string{
+		filepath.Join(p.Runtime, "daemon.lock"),
+		filepath.Join(p.Runtime, "control.sock.daemon.lock"),
+		p.Socket + ".daemon.lock",
+	} {
+		if path == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		candidates = append(candidates, path)
+	}
+	for _, path := range candidates {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			continue
+		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		}
+		_ = f.Close()
+		if paths.IsLockContention(err) {
+			return fmt.Errorf("检测到旧版本后台实例仍在运行（%s）；请先停止旧进程后再启动", path)
+		}
+	}
+	return nil
+}
+
+func acquireDaemonLock(path, socket string) (*os.File, error) {
+	if err := paths.EnsurePrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
@@ -173,15 +261,38 @@ func acquireDaemonLock(path string) (*os.File, error) {
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		var ownerSocket string
+		if paths.IsLockContention(err) {
+			ownerSocket = readLockOwnerSocket(path)
+		}
 		_ = f.Close()
 		if paths.IsLockContention(err) {
+			if ownerSocket == "" {
+				return nil, fmt.Errorf("后台服务锁已被占用但无法读取占有者信息；请确认没有残留的 daemon 进程")
+			}
+			if socket != "" && filepath.Clean(ownerSocket) != filepath.Clean(socket) {
+				return nil, fmt.Errorf("当前运行目录或数据/配置目录已被另一个后台实例占用（socket=%s）；如需独立多实例请设置独立的 KITTEN_META_HOME、KITTEN_META_CONFIG 与 KITTEN_META_RUNTIME", ownerSocket)
+			}
 			return nil, fmt.Errorf("%w: %v", errDaemonLocked, err)
 		}
 		return nil, fmt.Errorf("获取后台服务锁失败：%w", err)
 	}
 	_ = f.Truncate(0)
-	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	_, _ = fmt.Fprintf(f, "%d\n%s\n", os.Getpid(), socket)
 	return f, nil
+}
+
+func readLockOwnerSocket(path string) string {
+	for i := 0; i < 10; i++ {
+		if data, err := os.ReadFile(path); err == nil {
+			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+			if len(lines) >= 2 && strings.TrimSpace(lines[1]) != "" {
+				return strings.TrimSpace(lines[1])
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return ""
 }
 
 func releaseDaemonLock(f *os.File) {
@@ -192,10 +303,16 @@ func releaseDaemonLock(f *os.File) {
 	_ = f.Close()
 }
 
-func setupLogging(p paths.Paths, debug bool) *paths.RotatingWriter {
+func releaseDaemonLocks(locks []*os.File) {
+	for i := len(locks) - 1; i >= 0; i-- {
+		releaseDaemonLock(locks[i])
+	}
+}
+
+func setupLogging(p paths.Paths, debug bool) (*paths.RotatingWriter, error) {
 	rw, err := paths.OpenRotatingWriter(p.DaemonLog, 2<<20)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	if debug {
 		log.SetOutput(io.MultiWriter(os.Stderr, rw))
@@ -203,7 +320,7 @@ func setupLogging(p paths.Paths, debug bool) *paths.RotatingWriter {
 		log.SetOutput(rw)
 	}
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
-	return rw
+	return rw, nil
 }
 
 // Shutdown stops the core (per setting), the tray and the server.

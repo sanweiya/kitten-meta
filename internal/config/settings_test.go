@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -125,8 +126,13 @@ func TestLoadSettingsRecoversInvalidValues(t *testing.T) {
 	if st.Snapshot().MixedPort != 7900 || st.Snapshot().APIPort != 19098 {
 		t.Fatalf("expected default ports, got %+v", st.Snapshot())
 	}
-	backups, err := filepath.Glob(path + ".corrupt-*")
-	if err != nil || len(backups) != 1 {
+	if backups, err := filepath.Glob(path + ".corrupt-*"); err != nil || len(backups) != 1 {
 		t.Fatalf("expected backup for invalid settings, got %v %v", backups, err)
+	}
+	if notice := st.TakeRecoveryNotice(); !strings.Contains(notice, "恢复默认") {
+		t.Fatalf("expected recovery notice, got %q", notice)
+	}
+	if again := st.TakeRecoveryNotice(); again != "" {
+		t.Fatalf("expected notice to be cleared after read, got %q", again)
 	}
 }

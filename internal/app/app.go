@@ -128,12 +128,12 @@ func runDesktop(p paths.Paths, opts Options) error {
 		system.Notify("Kitten Meta 启动失败", err.Error())
 		return err
 	}
-	st, err := config.LoadSettings(p.Settings)
+	silent, err := desktopSilentStart(p)
 	if err != nil {
 		system.Notify("Kitten Meta 启动失败", "读取设置失败："+err.Error())
 		return err
 	}
-	if !desktopShouldOpenTUI(opts.Page, opts.Show, st.Snapshot().SilentStart) {
+	if !desktopShouldOpenTUI(opts.Page, opts.Show, silent) {
 		// Silent start never creates a TUI, but if one is already open it is
 		// still useful to raise that window instead of doing nothing.
 		focusExistingTUI(p, "")
@@ -148,6 +148,9 @@ func runDesktop(p paths.Paths, opts Options) error {
 		return err
 	}
 	var args []string
+	if opts.Socket != "" {
+		args = append(args, "--socket="+opts.Socket)
+	}
 	if opts.Page != "" {
 		args = append(args, "--page="+opts.Page)
 	}
@@ -156,6 +159,23 @@ func runDesktop(p paths.Paths, opts Options) error {
 		return err
 	}
 	return nil
+}
+
+func desktopSilentStart(p paths.Paths) (bool, error) {
+	if p.Socket != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var remote config.Settings
+		err := ipc.CallCommand(ctx, p.Socket, "settings", nil, &remote)
+		cancel()
+		if err == nil {
+			return remote.SilentStart, nil
+		}
+	}
+	st, err := config.LoadSettings(p.Settings)
+	if err != nil {
+		return false, err
+	}
+	return st.Snapshot().SilentStart, nil
 }
 
 func desktopShouldOpenTUI(page string, show, silent bool) bool {
@@ -184,6 +204,9 @@ func focusExistingTUI(p paths.Paths, page string) bool {
 }
 
 func acquireTUILock(p paths.Paths) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(p.TUILock), 0o700); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(p.TUILock, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -288,6 +311,7 @@ func findDaemonBinary() string {
 func setupLogging(p paths.Paths, debug bool) *paths.RotatingWriter {
 	rw, err := paths.OpenRotatingWriter(p.TUILog, 2<<20)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "kitten-meta: 初始化 TUI 日志失败：%v\n", err)
 		return nil
 	}
 	if debug {

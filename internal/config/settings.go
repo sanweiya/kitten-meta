@@ -81,9 +81,10 @@ func newSecret() string {
 
 // Store is a concurrency-safe settings holder.
 type SettingsStore struct {
-	mu   sync.RWMutex
-	path string
-	s    Settings
+	mu             sync.RWMutex
+	path           string
+	s              Settings
+	recoveryNotice string
 }
 
 // Load reads settings from path, creating defaults on first run.
@@ -97,7 +98,8 @@ func LoadSettings(path string) (*SettingsStore, error) {
 		// Start from defaults so newly added fields keep sensible values when
 		// an older settings file does not contain them.
 		if err := json.Unmarshal(data, &st.s); err != nil {
-			backupCorruptSettings(path, "设置文件损坏", err)
+			backup := backupCorruptSettings(path, "设置文件损坏", err)
+			st.recoveryNotice = formatRecoveryNotice("设置文件损坏并已恢复默认设置", backup)
 			st.s = Defaults()
 			needSave = true
 			existed = false
@@ -115,7 +117,8 @@ func LoadSettings(path string) (*SettingsStore, error) {
 		if !existed {
 			return nil, err
 		}
-		backupCorruptSettings(path, "设置内容无效", err)
+		backup := backupCorruptSettings(path, "设置内容无效", err)
+		st.recoveryNotice = formatRecoveryNotice("设置包含无效参数并已恢复默认设置", backup)
 		st.s = Defaults()
 		st.s.APISecret = newSecret()
 		needSave = true
@@ -128,13 +131,44 @@ func LoadSettings(path string) (*SettingsStore, error) {
 	return st, nil
 }
 
-func backupCorruptSettings(path, reason string, cause error) {
-	backup := path + ".corrupt-" + time.Now().Format("20060102-150405")
+func uniqueCorruptPath(base string) string {
+	if _, err := os.Lstat(base); os.IsNotExist(err) {
+		return base
+	}
+	for i := 1; i < 1000; i++ {
+		candidate := fmt.Sprintf("%s.%d", base, i)
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
+	return fmt.Sprintf("%s.%d", base, time.Now().UnixNano())
+}
+
+func formatRecoveryNotice(prefix, backup string) string {
+	if backup != "" {
+		return fmt.Sprintf("%s（已备份至 %s）", prefix, backup)
+	}
+	return prefix
+}
+
+func backupCorruptSettings(path, reason string, cause error) string {
+	backup := uniqueCorruptPath(path + ".corrupt-" + time.Now().Format("20060102-150405"))
 	if rerr := os.Rename(path, backup); rerr == nil {
 		log.Printf("%s，已备份至 %s 并恢复默认设置：%v", reason, backup, cause)
+		return backup
 	} else {
 		log.Printf("%s（备份失败：%v），已恢复默认设置：%v", reason, rerr, cause)
+		return ""
 	}
+}
+
+// TakeRecoveryNotice returns and clears any startup settings recovery warning.
+func (st *SettingsStore) TakeRecoveryNotice() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	msg := st.recoveryNotice
+	st.recoveryNotice = ""
+	return msg
 }
 
 // Validate checks ranges and enumerations.
