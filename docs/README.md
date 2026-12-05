@@ -1,4 +1,5 @@
 # 文档
 
-- 项目说明、快捷键、架构与排障见仓库根目录 [README](../README.md)。
+- 项目说明、快捷键与排障见仓库根目录 [README](../README.md)。
+- 开发架构、目录职责与构建测试细节见 [development.md](development.md)。
 - 截图位于 [screenshots](screenshots/)。
