@@ -92,3 +92,22 @@ func TestExpandPath(t *testing.T) {
 		t.Fatalf("ExpandPath = %q", got)
 	}
 }
+
+func TestLoadSettingsRecoversCorruptJSON(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadSettings(path)
+	if err != nil {
+		t.Fatalf("expected recovery, got %v", err)
+	}
+	if st.Snapshot().MixedPort != 7900 {
+		t.Fatalf("expected default port, got %d", st.Snapshot().MixedPort)
+	}
+	backups, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected corrupt backup file, got %v %v", backups, err)
+	}
+}

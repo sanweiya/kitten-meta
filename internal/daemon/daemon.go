@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -57,6 +58,16 @@ func Run(opts Options) error {
 	}
 	_ = os.Setenv("KITTEN_META_SOCKET", p.Socket)
 	setupLogging(p, opts.Debug)
+
+	lock, err := acquireDaemonLock(p.DaemonLock)
+	if err != nil {
+		if errors.Is(err, errDaemonLocked) {
+			log.Printf("后台服务已在运行，忽略本次启动")
+			return nil
+		}
+		return err
+	}
+	defer releaseDaemonLock(lock)
 
 	if ipc.WaitForServer(p.Socket) {
 		// Autostart entries and desktop "open" actions may race with an
@@ -146,7 +157,32 @@ func Run(opts Options) error {
 	return nil
 }
 
+var errDaemonLocked = errors.New("daemon already locked")
+
+func acquireDaemonLock(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, errDaemonLocked
+	}
+	_ = f.Truncate(0)
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	return f, nil
+}
+
+func releaseDaemonLock(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+}
+
 func setupLogging(p paths.Paths, debug bool) {
+	paths.RotateLog(p.DaemonLog, 2<<20)
 	f, err := os.OpenFile(p.DaemonLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
@@ -279,7 +315,13 @@ func (d *Daemon) stateLoop() {
 
 func (d *Daemon) startTray() error {
 	if d.tray == nil {
-		d.tray = &trayManager{paths: d.paths}
+		d.tray = &trayManager{
+			paths: d.paths,
+			onGiveUp: func(err error) {
+				log.Printf("托盘不可用，已停用托盘显示：%v", err)
+				_ = d.ctrl.SetShowTray(false)
+			},
+		}
 	}
 	return d.tray.Start()
 }

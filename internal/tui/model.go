@@ -131,10 +131,14 @@ type Model struct {
 
 	modal *modal
 
-	toast          Toast
-	busy           string
-	coreProgress   *controller.CoreProgress
-	pendingRestart bool
+	toast                 Toast
+	toastSeq              uint64
+	toastPending          bool
+	busy                  string
+	coreProgress          *controller.CoreProgress
+	pendingRestart        bool
+	pendingRestartPID     int
+	pendingRestartStarted time.Time
 
 	tick             int
 	spinner          int
@@ -148,24 +152,25 @@ type Model struct {
 	zoneBaseY  int
 
 	lastPageReport string
+	pageSaveSeq    uint64
 }
 
 // New constructs the TUI model.
 func New(opts Options) *Model {
 	m := &Model{
-		ctrl:        opts.Controller,
-		opts:        opts,
-		page:        PageOverview,
-		logFollow:   true,
-		logLevel:    "",
-		snap:        opts.Controller.Snapshot(),
-		settings:    opts.Controller.Settings(),
-		metrics:     opts.Controller.Metrics(),
-		history:     opts.Controller.History(),
-		logs:        opts.Controller.Logs(),
-		connections: opts.Controller.Connections(),
-		rules:       opts.Controller.Rules(),
-		proxies:     opts.Controller.Proxies(),
+		ctrl:          opts.Controller,
+		opts:          opts,
+		page:          PageOverview,
+		logFollow:     true,
+		logLevel:      "",
+		snap:          opts.Controller.Snapshot(),
+		settings:      opts.Controller.Settings(),
+		metrics:       opts.Controller.Metrics(),
+		history:       opts.Controller.History(),
+		logs:          opts.Controller.Logs(),
+		connections:   opts.Controller.Connections(),
+		rules:         opts.Controller.Rules(),
+		proxies:       opts.Controller.Proxies(),
 		proxyFocus:    1,
 		profiles:      opts.Controller.Profiles(),
 		autostart:     system.AutostartEnabled(),
@@ -237,14 +242,23 @@ func (m *Model) navigate(page Page, push bool) tea.Cmd {
 	m.cmdMode = false
 	m.cmdInput.Blur()
 	m.modal = nil
+	id := page.info().id
 	if m.opts.OnPage != nil {
-		m.opts.OnPage(page.info().id)
+		m.opts.OnPage(id)
 	}
-	m.lastPageReport = page.info().id
-	if m.ctrl != nil {
-		go func(id string) { _ = m.ctrl.SetLastPage(id) }(page.info().id)
+	m.lastPageReport = id
+	var cmds []tea.Cmd
+	if cmd := m.enterPageCmd(); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
-	return m.enterPageCmd()
+	if m.ctrl != nil && id != m.settings.LastPage {
+		m.pageSaveSeq++
+		seq := m.pageSaveSeq
+		cmds = append(cmds, tea.Tick(600*time.Millisecond, func(time.Time) tea.Msg {
+			return saveLastPageMsg{seq: seq, page: id}
+		}))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) enterPageCmd() tea.Cmd {
@@ -308,6 +322,22 @@ func waitEvent(ch <-chan controller.Event) tea.Cmd {
 
 func (m *Model) setToast(level, text string) {
 	m.toast = Toast{Level: level, Text: text, Until: time.Now().Add(4 * time.Second)}
+	m.toastPending = true
+}
+
+func (m *Model) consumeToastCmd() tea.Cmd {
+	if !m.toastPending || m.toast.Until.IsZero() {
+		m.toastPending = false
+		return nil
+	}
+	m.toastPending = false
+	m.toastSeq++
+	seq := m.toastSeq
+	wait := time.Until(m.toast.Until) + 50*time.Millisecond
+	if wait < 50*time.Millisecond {
+		wait = 50 * time.Millisecond
+	}
+	return tea.Tick(wait, func(time.Time) tea.Msg { return toastExpireMsg(seq) })
 }
 
 func (m *Model) syncProxySelection() {

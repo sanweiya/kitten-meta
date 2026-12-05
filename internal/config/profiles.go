@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path"
@@ -78,6 +79,7 @@ type Profile struct {
 	Subscription Subscription `json:"subscription,omitempty"`
 	Order        int          `json:"order"`
 	AutoUpdate   bool         `json:"auto_update"`
+	CustomName   bool         `json:"custom_name,omitempty"`
 }
 
 // KindLabel is the Chinese display name.
@@ -139,16 +141,22 @@ func LoadProfiles(indexPath, dir string) (*ProfileStore, error) {
 	s := &ProfileStore{index: indexPath, dir: dir, statsCache: map[string]cachedStats{}}
 	existed := false
 	if data, err := os.ReadFile(indexPath); err == nil {
-		existed = true
 		var idx profileIndex
 		if err := json.Unmarshal(data, &idx); err != nil {
-			return nil, fmt.Errorf("读取订阅索引：%w", err)
+			backup := indexPath + ".corrupt-" + time.Now().Format("20060102-150405")
+			if rerr := os.Rename(indexPath, backup); rerr == nil {
+				log.Printf("订阅索引文件损坏，已备份至 %s 并重建：%v", backup, err)
+			} else {
+				log.Printf("订阅索引文件损坏（备份失败：%v），将重建：%v", rerr, err)
+			}
+		} else {
+			existed = true
+			s.profiles = idx.Items
+			for i := range s.profiles {
+				s.profiles[i].Name = cleanName(s.profiles[i].Name, "未命名配置")
+			}
+			s.current = idx.Current
 		}
-		s.profiles = idx.Items
-		for i := range s.profiles {
-			s.profiles[i].Name = cleanName(s.profiles[i].Name, "未命名配置")
-		}
-		s.current = idx.Current
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("读取订阅索引：%w", err)
 	}
@@ -222,8 +230,13 @@ func (s *ProfileStore) SetCurrent(id string) error {
 	if s.findLocked(id) == nil {
 		return profileErr("配置不存在")
 	}
+	prev := s.current
 	s.current = id
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.current = prev
+		return err
+	}
+	return nil
 }
 
 func (s *ProfileStore) findLocked(id string) *Profile {
@@ -246,8 +259,15 @@ func (s *ProfileStore) nextOrderLocked() int {
 }
 
 func (s *ProfileStore) uniqueNameLocked(name string) string {
+	return s.uniqueNameExcludingLocked(name, "")
+}
+
+func (s *ProfileStore) uniqueNameExcludingLocked(name, excludeID string) string {
 	existing := map[string]bool{}
 	for _, p := range s.profiles {
+		if p.ID == excludeID {
+			continue
+		}
 		existing[p.Name] = true
 	}
 	if !existing[name] {
@@ -262,6 +282,7 @@ func (s *ProfileStore) uniqueNameLocked(name string) string {
 }
 
 func (s *ProfileStore) addManualLocked(name, text string) (Profile, error) {
+	text = DecodeBase64IfNeeded(text)
 	data, err := ValidateConfigText(text)
 	if err != nil {
 		return Profile{}, err
@@ -290,11 +311,16 @@ func (s *ProfileStore) addManualLocked(name, text string) (Profile, error) {
 func (s *ProfileStore) AddManual(name, text string) (Profile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevProfiles := append([]Profile(nil), s.profiles...)
+	prevCurrent := s.current
 	p, err := s.addManualLocked(name, text)
 	if err != nil {
 		return Profile{}, err
 	}
 	if err := s.saveLocked(); err != nil {
+		s.profiles = prevProfiles
+		s.current = prevCurrent
+		_ = os.Remove(p.Path(s.dir))
 		return Profile{}, err
 	}
 	return p, nil
@@ -319,8 +345,10 @@ func (s *ProfileStore) AddRemote(rawURL, name string, proxyPort int) (Profile, e
 		return Profile{}, err
 	}
 	title := DecodeHeaderTitle(headers.Get("Profile-Title"))
-	if title == "" {
+	customName := false
+	if title == "" && strings.TrimSpace(name) != "" {
 		title = strings.TrimSpace(name)
+		customName = true
 	}
 	if title == "" {
 		title = u.Hostname()
@@ -337,9 +365,12 @@ func (s *ProfileStore) AddRemote(rawURL, name string, proxyPort int) (Profile, e
 		UpdatedAt:    time.Now().Unix(),
 		Subscription: ParseSubscription(headers.Get("Subscription-Userinfo")),
 		AutoUpdate:   true,
+		CustomName:   customName,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevProfiles := append([]Profile(nil), s.profiles...)
+	prevCurrent := s.current
 	p.Name = s.uniqueNameLocked(p.Name)
 	p.Order = s.nextOrderLocked()
 	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
@@ -350,6 +381,9 @@ func (s *ProfileStore) AddRemote(rawURL, name string, proxyPort int) (Profile, e
 		s.current = p.ID
 	}
 	if err := s.saveLocked(); err != nil {
+		s.profiles = prevProfiles
+		s.current = prevCurrent
+		_ = os.Remove(p.Path(s.dir))
 		return Profile{}, err
 	}
 	return p, nil
@@ -362,12 +396,14 @@ func (s *ProfileStore) AddLocalFile(source, name string) (Profile, error) {
 	if err != nil {
 		return Profile{}, profileErr("无法读取文件：%s", err)
 	}
-	text := string(data)
+	text := DecodeBase64IfNeeded(string(data))
 	if _, err := ValidateConfigText(text); err != nil {
 		return Profile{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevProfiles := append([]Profile(nil), s.profiles...)
+	prevCurrent := s.current
 	base := strings.TrimSuffix(filepath.Base(source), filepath.Ext(source))
 	if strings.TrimSpace(name) != "" {
 		base = name
@@ -389,6 +425,9 @@ func (s *ProfileStore) AddLocalFile(source, name string) (Profile, error) {
 		s.current = p.ID
 	}
 	if err := s.saveLocked(); err != nil {
+		s.profiles = prevProfiles
+		s.current = prevCurrent
+		_ = os.Remove(p.Path(s.dir))
 		return Profile{}, err
 	}
 	return p, nil
@@ -414,24 +453,33 @@ func (s *ProfileStore) Update(id string, proxyPort int) (Profile, error) {
 	if _, err := ValidateConfigText(text); err != nil {
 		return Profile{}, err
 	}
-	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
-		return Profile{}, err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.statsCache, p.Path(s.dir))
 	item := s.findLocked(id)
 	if item == nil {
 		return Profile{}, profileErr("配置不存在")
 	}
+	filePath := item.Path(s.dir)
+	prevBytes, prevReadErr := os.ReadFile(filePath)
+	prevItem := *item
+	if err := atomicfile.WriteFile(filePath, []byte(text), 0o600); err != nil {
+		return Profile{}, err
+	}
+	delete(s.statsCache, filePath)
 	item.UpdatedAt = time.Now().Unix()
 	if sub := ParseSubscription(headers.Get("Subscription-Userinfo")); sub != (Subscription{}) {
 		item.Subscription = sub
 	}
-	if title := DecodeHeaderTitle(headers.Get("Profile-Title")); title != "" {
-		item.Name = cleanName(title, item.Name)
+	if !item.CustomName {
+		if title := DecodeHeaderTitle(headers.Get("Profile-Title")); title != "" {
+			item.Name = s.uniqueNameExcludingLocked(cleanName(title, item.Name), id)
+		}
 	}
 	if err := s.saveLocked(); err != nil {
+		*item = prevItem
+		if prevReadErr == nil {
+			_ = atomicfile.WriteFile(filePath, prevBytes, 0o600)
+		}
 		return Profile{}, err
 	}
 	return *item, nil
@@ -439,23 +487,32 @@ func (s *ProfileStore) Update(id string, proxyPort int) (Profile, error) {
 
 // SaveContent replaces a profile's YAML.
 func (s *ProfileStore) SaveContent(id, text string) error {
+	text = DecodeBase64IfNeeded(text)
 	if _, err := ValidateConfigText(text); err != nil {
-		return err
-	}
-	p, ok := s.Get(id)
-	if !ok {
-		return profileErr("配置不存在")
-	}
-	if err := atomicfile.WriteFile(p.Path(s.dir), []byte(text), 0o600); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.statsCache, p.Path(s.dir))
-	if item := s.findLocked(id); item != nil {
-		item.UpdatedAt = time.Now().Unix()
+	item := s.findLocked(id)
+	if item == nil {
+		return profileErr("配置不存在")
 	}
-	return s.saveLocked()
+	filePath := item.Path(s.dir)
+	prevBytes, prevReadErr := os.ReadFile(filePath)
+	prevUpdatedAt := item.UpdatedAt
+	if err := atomicfile.WriteFile(filePath, []byte(text), 0o600); err != nil {
+		return err
+	}
+	delete(s.statsCache, filePath)
+	item.UpdatedAt = time.Now().Unix()
+	if err := s.saveLocked(); err != nil {
+		item.UpdatedAt = prevUpdatedAt
+		if prevReadErr == nil {
+			_ = atomicfile.WriteFile(filePath, prevBytes, 0o600)
+		}
+		return err
+	}
+	return nil
 }
 
 // SetAutoUpdate toggles automatic updates for one profile.
@@ -466,8 +523,13 @@ func (s *ProfileStore) SetAutoUpdate(id string, enabled bool) error {
 	if p == nil {
 		return profileErr("配置不存在")
 	}
+	prev := p.AutoUpdate
 	p.AutoUpdate = enabled
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		p.AutoUpdate = prev
+		return err
+	}
+	return nil
 }
 
 // Rename changes a profile's display name.
@@ -482,8 +544,15 @@ func (s *ProfileStore) Rename(id, name string) error {
 	if p == nil {
 		return profileErr("配置不存在")
 	}
-	p.Name = s.uniqueNameLocked(cleanName(name, p.Name))
-	return s.saveLocked()
+	prevName, prevCustom := p.Name, p.CustomName
+	p.Name = s.uniqueNameExcludingLocked(cleanName(name, p.Name), id)
+	p.CustomName = true
+	if err := s.saveLocked(); err != nil {
+		p.Name = prevName
+		p.CustomName = prevCustom
+		return err
+	}
+	return nil
 }
 
 // Move shifts a profile up (delta < 0) or down (delta > 0) in the list.
@@ -493,6 +562,7 @@ func (s *ProfileStore) Move(id string, delta int) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevProfiles := append([]Profile(nil), s.profiles...)
 	ordered := make([]Profile, len(s.profiles))
 	copy(ordered, s.profiles)
 	sort.SliceStable(ordered, func(i, j int) bool {
@@ -532,7 +602,11 @@ func (s *ProfileStore) Move(id string, delta int) error {
 		ordered[i].Order = i
 	}
 	s.profiles = ordered
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.profiles = prevProfiles
+		return err
+	}
+	return nil
 }
 
 // Delete removes a profile and its YAML file.
@@ -543,7 +617,10 @@ func (s *ProfileStore) Delete(id string) error {
 	if p == nil {
 		return nil
 	}
-	s.profiles = slicesDelete(s.profiles, id)
+	removed := *p
+	prevProfiles := append([]Profile(nil), s.profiles...)
+	prevCurrent := s.current
+	s.profiles = slicesDelete(append([]Profile(nil), s.profiles...), id)
 	if s.current == id {
 		if len(s.profiles) > 0 {
 			s.current = s.profiles[0].ID
@@ -552,10 +629,12 @@ func (s *ProfileStore) Delete(id string) error {
 		}
 	}
 	if err := s.saveLocked(); err != nil {
+		s.profiles = prevProfiles
+		s.current = prevCurrent
 		return err
 	}
-	delete(s.statsCache, p.Path(s.dir))
-	_ = os.Remove(p.Path(s.dir))
+	delete(s.statsCache, removed.Path(s.dir))
+	_ = os.Remove(removed.Path(s.dir))
 	return nil
 }
 

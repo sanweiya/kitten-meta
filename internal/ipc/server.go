@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -42,6 +43,7 @@ type Server struct {
 	onClientsChanged func()
 
 	listener net.Listener
+	lockFile *os.File
 	once     sync.Once
 	done     chan struct{}
 }
@@ -52,13 +54,25 @@ func NewServer(path string, handler Handler) (*Server, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
+	lockFile, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("打开控制 socket 锁失败：%w", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		return nil, fmt.Errorf("已有 Kitten Meta 实例在运行")
+	}
 	if conn, err := net.DialTimeout("unix", path, 300*time.Millisecond); err == nil {
 		_ = conn.Close()
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
 		return nil, fmt.Errorf("已有 Kitten Meta 实例在运行")
 	}
 	_ = os.Remove(path)
 	ln, err := net.Listen("unix", path)
 	if err != nil {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
 		return nil, fmt.Errorf("监听控制 socket：%w", err)
 	}
 	_ = os.Chmod(path, 0o600)
@@ -67,6 +81,7 @@ func NewServer(path string, handler Handler) (*Server, error) {
 		handler:  handler,
 		clients:  map[*serverClient]struct{}{},
 		listener: ln,
+		lockFile: lockFile,
 		done:     make(chan struct{}),
 	}
 	go s.acceptLoop()
@@ -248,6 +263,10 @@ func (s *Server) Close() {
 		select {
 		case <-s.done:
 		case <-time.After(time.Second):
+		}
+		if s.lockFile != nil {
+			_ = syscall.Flock(int(s.lockFile.Fd()), syscall.LOCK_UN)
+			_ = s.lockFile.Close()
 		}
 	})
 }

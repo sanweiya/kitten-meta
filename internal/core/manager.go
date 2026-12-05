@@ -26,6 +26,7 @@ import (
 	"github.com/cx/kitten-meta/internal/mihomo"
 	"github.com/cx/kitten-meta/internal/netutil"
 	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/cx/kitten-meta/internal/system"
 	"github.com/cx/kitten-meta/internal/version"
 )
 
@@ -59,6 +60,7 @@ type Manager struct {
 
 	cmd         *exec.Cmd
 	waitCh      chan struct{}
+	gen         uint64
 	api         *mihomo.Client
 	apiPort     int
 	apiSecret   string
@@ -183,7 +185,7 @@ func IsNewer(current, latest string) bool {
 func (m *Manager) Running() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cmd != nil && m.cmd.Process != nil && m.cmd.ProcessState == nil
+	return m.cmd != nil && m.cmd.Process != nil && m.waitCh != nil
 }
 
 // StartedAt is when the current process was launched.
@@ -274,20 +276,29 @@ func (m *Manager) Start(ctx context.Context, profile map[string]any, progress Pr
 	}
 	_ = logFile.Close()
 	_ = os.WriteFile(m.paths.CorePID, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	waitCh := make(chan struct{})
 	m.mu.Lock()
+	m.gen++
+	gen := m.gen
 	m.cmd = cmd
-	m.waitCh = make(chan struct{})
+	m.waitCh = waitCh
 	m.startedAt = time.Now()
 	m.intentional = false
 	m.mu.Unlock()
-	go m.watch(cmd)
+	go m.watch(cmd, waitCh, gen)
 	report(progress, 30, "等待控制器就绪…")
 
 	api := m.API()
 	deadline := time.Now().Add(100 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
-		if cmd.ProcessState != nil || !processAlive(cmd.Process.Pid) {
+		exited := false
+		select {
+		case <-waitCh:
+			exited = true
+		default:
+		}
+		if exited || !processAlive(cmd.Process.Pid) {
 			break
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -316,27 +327,29 @@ func (m *Manager) Start(ctx context.Context, profile map[string]any, progress Pr
 	return nil
 }
 
-func (m *Manager) watch(cmd *exec.Cmd) {
+func (m *Manager) watch(cmd *exec.Cmd, waitCh chan struct{}, gen uint64) {
 	err := cmd.Wait()
 	code := 0
 	if cmd.ProcessState != nil {
 		code = cmd.ProcessState.ExitCode()
 	}
 	m.mu.Lock()
+	current := m.gen == gen
 	if m.cmd == cmd {
 		m.cmd = nil
 		m.startedAt = time.Time{}
 	}
-	waitCh := m.waitCh
-	m.waitCh = nil
+	if m.waitCh == waitCh {
+		m.waitCh = nil
+	}
 	intentional := m.intentional
 	fn := m.onExit
 	m.mu.Unlock()
-	if waitCh != nil {
-		close(waitCh)
+	close(waitCh)
+	if current {
+		_ = os.Remove(m.paths.CorePID)
 	}
-	_ = os.Remove(m.paths.CorePID)
-	if !intentional && fn != nil {
+	if current && !intentional && fn != nil {
 		fn(code, err)
 	}
 }
@@ -716,8 +729,7 @@ func (m *Manager) Install(ctx context.Context, rel Release, progress Progress) (
 
 // OpenDataDir opens the data directory in the desktop file manager.
 func (m *Manager) OpenDataDir() error {
-	cmd := exec.Command("xdg-open", m.paths.Data)
-	return cmd.Start()
+	return system.OpenPath(m.paths.Data)
 }
 
 func report(fn Progress, percent int, message string) {

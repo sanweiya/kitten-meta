@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"syscall"
 )
 
 // Paths is the complete set of runtime and configuration locations.
@@ -32,6 +33,7 @@ type Paths struct {
 	TUILog     string
 	TUILock    string
 	DaemonPID  string
+	DaemonLock string
 }
 
 // Resolve builds the paths, honouring the following test/debug overrides:
@@ -77,19 +79,53 @@ func Resolve() Paths {
 		TUILog:     filepath.Join(data, "logs", "tui.log"),
 		TUILock:    filepath.Join(runtime, "tui.lock"),
 		DaemonPID:  filepath.Join(runtime, "daemon.pid"),
+		DaemonLock: filepath.Join(runtime, "daemon.lock"),
 	}
 	return p
 }
 
 // Ensure creates every directory the application writes to.
 func (p Paths) Ensure() error {
-	dirs := []string{p.Data, p.Config, p.Cache, p.Runtime, p.Profiles, p.Logs, p.Bin, p.Geo, p.State}
+	dirs := []string{p.Data, p.Config, p.Cache, p.Profiles, p.Logs, p.Bin, p.Geo, p.State}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return fmt.Errorf("创建 %s: %w", d, err)
 		}
 	}
+	if err := ensurePrivateDir(p.Runtime); err != nil {
+		return fmt.Errorf("创建 %s: %w", p.Runtime, err)
+	}
 	return nil
+}
+
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("运行时目录类型无效")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) {
+		return fmt.Errorf("运行时目录所有者与当前用户不匹配")
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+// RotateLog moves an oversized log file to a single .1 backup before opening it
+// so long-lived background processes keep bounded disk usage.
+func RotateLog(path string, maxBytes int64) {
+	if maxBytes <= 0 {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < maxBytes {
+		return
+	}
+	_ = os.Rename(path, path+".1")
 }
 
 // CoreCandidates returns mihomo locations in preference order.

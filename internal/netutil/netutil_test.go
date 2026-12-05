@@ -47,3 +47,23 @@ func TestFetchRespectsCustomUserAgent(t *testing.T) {
 		t.Fatalf("text=%q ua=%q", text, gotUA)
 	}
 }
+
+func TestDownloadChunkedUnknownContentLength(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		if f, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("part1-"))
+			f.Flush()
+			_, _ = w.Write([]byte("part2"))
+		}
+	}))
+	defer srv.Close()
+
+	data, err := Download(context.Background(), srv.URL, 0, 1024, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "part1-part2" {
+		t.Fatalf("data = %q", data)
+	}
+}

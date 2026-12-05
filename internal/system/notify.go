@@ -52,11 +52,14 @@ func ActivateWindow() bool {
 	return false
 }
 
-// OpenURI opens a URL with the desktop's default handler.
+// OpenURI opens a URL or path with the desktop's default handler.
 func OpenURI(uri string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, "xdg-open", uri).Start()
+	cmd := exec.Command("xdg-open", uri)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("打开 %s 失败：%w", uri, err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // OpenPath opens a file or directory.
@@ -97,6 +100,7 @@ func LaunchTerminal(bin string, args ...string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动终端失败：%w", err)
 	}
+	go func() { _ = cmd.Wait() }()
 	return nil
 }
 

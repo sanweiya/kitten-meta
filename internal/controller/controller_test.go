@@ -1,13 +1,17 @@
 package controller
 
 import (
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/cx/kitten-meta/internal/config"
+	"github.com/cx/kitten-meta/internal/core"
 	"github.com/cx/kitten-meta/internal/mihomo"
+	"github.com/cx/kitten-meta/internal/paths"
+	"github.com/cx/kitten-meta/internal/system"
 )
 
 func TestPickCurrentProxy(t *testing.T) {
@@ -97,10 +101,10 @@ func TestPrimarySelectorAndTUIConnected(t *testing.T) {
 
 func TestSortedGroupsDeterministicAndPreservesProfileOrder(t *testing.T) {
 	proxies := map[string]mihomo.Proxy{
-		"GLOBAL": {Name: "GLOBAL", Type: "Selector", All: []string{"DIRECT", "节点选择", "自动选择", "YouTube", "OpenAI"}},
-		"节点选择":   {Name: "节点选择", Type: "Selector"},
-		"自动选择":   {Name: "自动选择", Type: "URLTest"},
-		"OpenAI": {Name: "OpenAI", Type: "Selector"},
+		"GLOBAL":  {Name: "GLOBAL", Type: "Selector", All: []string{"DIRECT", "节点选择", "自动选择", "YouTube", "OpenAI"}},
+		"节点选择":    {Name: "节点选择", Type: "Selector"},
+		"自动选择":    {Name: "自动选择", Type: "URLTest"},
+		"OpenAI":  {Name: "OpenAI", Type: "Selector"},
 		"YouTube": {Name: "YouTube", Type: "Selector"},
 		"Netflix": {Name: "Netflix", Type: "Selector"},
 	}
@@ -149,5 +153,26 @@ func TestSetTUIConnectedReleasesIdleCachesAndBoundsRing(t *testing.T) {
 	}
 	if len(c.logs) != idleLogCap {
 		t.Fatalf("idle len(logs) = %d, want %d", len(c.logs), idleLogCap)
+	}
+}
+
+func TestOnCoreExitIgnoresStoppedState(t *testing.T) {
+	dir := t.TempDir()
+	st, err := config.LoadSettings(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := paths.Paths{Data: dir, State: filepath.Join(dir, "state")}
+	c := &Controller{
+		paths:       p,
+		settings:    st,
+		core:        core.New(p, st),
+		systemProxy: system.NewSystemProxy(p),
+		state:       StateStopped,
+		events:      make(chan Event, 16),
+	}
+	c.onCoreExit(1, errors.New("exit 1"))
+	if c.state != StateStopped || c.lastErr != "" {
+		t.Fatalf("stale onCoreExit mutated stopped controller: state=%v err=%q", c.state, c.lastErr)
 	}
 }

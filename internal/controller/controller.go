@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -98,18 +99,35 @@ func New(p paths.Paths, settings *config.SettingsStore, profiles *config.Profile
 		events:      make(chan Event, 1024),
 		loopDone:    make(chan struct{}),
 	}
-	s := settings.Snapshot()
-	c.proxyActive = sp.IsEnabled(s.MixedPort)
-	if c.proxyActive && !s.SystemProxyPreference {
-		_ = settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true })
-	}
 	cm.OnExit(c.onCoreExit)
 	ctx, cancel := context.WithCancel(context.Background())
 	c.loopCancel = cancel
 	go c.loop(ctx)
+	go c.syncInitialSystemProxy()
 	go c.refreshCoreInfo(context.Background())
 	go c.maybeAutoUpdate()
 	return c
+}
+
+func (c *Controller) syncInitialSystemProxy() {
+	s := c.settings.Snapshot()
+	active := c.systemProxy.IsEnabled(s.MixedPort)
+	c.mu.Lock()
+	if c.shuttingDown {
+		c.mu.Unlock()
+		return
+	}
+	changed := c.proxyActive != active
+	c.proxyActive = active
+	c.mu.Unlock()
+	if active && !s.SystemProxyPreference {
+		_ = c.settings.Set(func(st *config.Settings) { st.SystemProxyPreference = true })
+		changed = true
+	}
+	if changed {
+		c.emit(EventSettings, c.Settings())
+		c.emit(EventState, c.Snapshot())
+	}
 }
 
 // Events returns the event stream. The channel is never closed.
@@ -505,11 +523,9 @@ func (c *Controller) stopLocked() {
 	c.emit(EventState, c.Snapshot())
 	c.stopStreams()
 	c.core.Stop()
-	if c.systemProxy.IsEnabled(c.settings.Snapshot().MixedPort) {
-		_, _ = c.systemProxy.Disable()
-	}
+	proxyActive := c.disableSystemProxy(true)
 	c.mu.Lock()
-	c.proxyActive = false
+	c.proxyActive = proxyActive
 	c.state = StateStopped
 	c.lastErr = ""
 	c.startedAt = time.Time{}
@@ -564,9 +580,7 @@ func (c *Controller) Shutdown(ctx context.Context) {
 		c.loopCancel()
 	}
 	c.stopStreams()
-	if c.systemProxy.IsEnabled(c.settings.Snapshot().MixedPort) {
-		_, _ = c.systemProxy.Disable()
-	}
+	c.disableSystemProxy(false)
 	if c.settings.Snapshot().StopCoreOnQuit {
 		c.core.Stop()
 	}
@@ -608,13 +622,15 @@ func (c *Controller) SetMode(mode string) error {
 
 // SetSystemProxy enables or disables the desktop proxy.
 func (c *Controller) SetSystemProxy(enabled bool) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	s := c.settings.Snapshot()
 	if enabled {
 		c.mu.RLock()
 		running := c.state == StateRunning
 		c.mu.RUnlock()
 		if !running {
-			if err := c.Start(context.Background()); err != nil {
+			if err := c.startLocked(context.Background()); err != nil {
 				return err
 			}
 		}
@@ -804,17 +820,35 @@ func (c *Controller) RefreshCoreInfo() {
 	c.refreshCoreInfo(context.Background())
 }
 
+func (c *Controller) disableSystemProxy(notify bool) bool {
+	port := c.settings.Snapshot().MixedPort
+	if !c.systemProxy.IsEnabled(port) {
+		return false
+	}
+	if _, err := c.systemProxy.Disable(); err != nil {
+		log.Printf("关闭系统代理失败：%v", err)
+		if notify {
+			c.toast("error", "关闭系统代理失败："+err.Error())
+		}
+		return c.systemProxy.IsEnabled(port)
+	}
+	return false
+}
+
 func (c *Controller) onCoreExit(code int, err error) {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	c.mu.Lock()
-	if c.shuttingDown {
+	if c.shuttingDown || c.state != StateRunning {
 		c.mu.Unlock()
 		return
 	}
 	c.mu.Unlock()
-	c.stopStreams()
-	if c.systemProxy.IsEnabled(c.settings.Snapshot().MixedPort) {
-		_, _ = c.systemProxy.Disable()
+	if c.core.Running() {
+		return
 	}
+	c.stopStreams()
+	proxyActive := c.disableSystemProxy(true)
 	tail := c.core.LogTail(6)
 	msg := fmt.Sprintf("mihomo 内核意外退出（代码 %d）", code)
 	if err != nil {
@@ -827,7 +861,7 @@ func (c *Controller) onCoreExit(code int, err error) {
 	c.state = StateError
 	c.lastErr = msg
 	c.startedAt = time.Time{}
-	c.proxyActive = false
+	c.proxyActive = proxyActive
 	c.mu.Unlock()
 	c.emit(EventState, c.Snapshot())
 	c.emit(EventSettings, c.Settings())

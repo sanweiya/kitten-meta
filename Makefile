@@ -25,13 +25,13 @@ daemon:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kitten-meta-daemon ./cmd/kitten-meta-daemon
 
 test:
-	go test ./...
+	go test -count=1 ./...
 
 vet:
 	go vet ./...
 
 race:
-	go test -race ./...
+	go test -race -count=1 ./...
 
 integration:
 	@test -n "$(MIHOMO)" || (echo "usage: make integration MIHOMO=/path/to/mihomo" >&2; exit 1)
@@ -68,6 +68,7 @@ uninstall-user:
 	rm -f $(PREFIX)/bin/kitten-meta $(PREFIX)/bin/kitten-meta-daemon $(PREFIX)/bin/kitten-meta-tray
 	rm -f $(PREFIX)/share/icons/hicolor/scalable/apps/kitten-meta.svg
 	rm -f $(PREFIX)/share/applications/kitten-meta.desktop
+	rm -f "$${XDG_CONFIG_HOME:-$(HOME)/.config}/autostart/kitten-meta.desktop"
 	@if [ -d "$(DESKTOP_DIR)" ] && [ "$(DESKTOP_DIR)" != "$(HOME)" ]; then rm -f "$(DESKTOP_DIR)/kitten-meta.desktop"; fi
 
 clean:

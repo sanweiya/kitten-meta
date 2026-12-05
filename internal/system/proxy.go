@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cx/kitten-meta/internal/atomicfile"
@@ -41,27 +42,50 @@ type proxyEndpoint struct {
 	Port int    `json:"port"`
 }
 
-// SystemProxy toggles the desktop HTTP/SOCKS proxy.
-type SystemProxy struct {
-	paths   paths.Paths
-	backend ProxyBackend
+type envBackup struct {
+	Values  map[string]string `json:"values"`
+	Present map[string]bool   `json:"present"`
+	Written map[string]string `json:"written,omitempty"`
+	SavedAt int64             `json:"saved_at"`
 }
 
-// NewSystemProxy detects the best available backend.
+var proxyEnvKeys = []string{"http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+
+// SystemProxy toggles the desktop HTTP/SOCKS proxy.
+type SystemProxy struct {
+	paths      paths.Paths
+	detectOnce sync.Once
+	backend    ProxyBackend
+	runCmd     func(ctx context.Context, name string, args ...string) ([]byte, error)
+	lookPath   func(file string) (string, error)
+}
+
+// NewSystemProxy creates a desktop proxy controller and probes the backend
+// asynchronously so daemon startup can open its IPC socket without waiting on
+// D-Bus/gsettings.
 func NewSystemProxy(p paths.Paths) *SystemProxy {
 	sp := &SystemProxy{paths: p, backend: BackendEnv}
-	if hasGSettings() {
-		sp.backend = BackendGSettings
-	}
+	go sp.ensureBackend()
 	return sp
 }
 
+func (s *SystemProxy) ensureBackend() ProxyBackend {
+	s.detectOnce.Do(func() {
+		if s.hasGSettings() {
+			s.backend = BackendGSettings
+		} else {
+			s.backend = BackendEnv
+		}
+	})
+	return s.backend
+}
+
 // Backend returns the selected backend.
-func (s *SystemProxy) Backend() ProxyBackend { return s.backend }
+func (s *SystemProxy) Backend() ProxyBackend { return s.ensureBackend() }
 
 // BackendLabel is a short Chinese description.
 func (s *SystemProxy) BackendLabel() string {
-	if s.backend == BackendGSettings {
+	if s.ensureBackend() == BackendGSettings {
 		return "桌面 GSettings"
 	}
 	return "会话环境变量"
@@ -70,17 +94,31 @@ func (s *SystemProxy) BackendLabel() string {
 // Available is true because the env fallback always works on Linux.
 func (s *SystemProxy) Available() bool { return true }
 
-func hasGSettings() bool {
-	if _, err := exec.LookPath("gsettings"); err != nil {
+func (s *SystemProxy) execOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if s.runCmd != nil {
+		return s.runCmd(ctx, name, args...)
+	}
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+func (s *SystemProxy) lookup(file string) (string, error) {
+	if s.lookPath != nil {
+		return s.lookPath(file)
+	}
+	return exec.LookPath(file)
+}
+
+func (s *SystemProxy) hasGSettings() bool {
+	if _, err := s.lookup("gsettings"); err != nil {
 		return false
 	}
 	desktop := strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP"))
 	if desktop != "" && !containsAny(desktop, "gnome", "cinnamon", "mate", "unity", "pantheon", "budgie") {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "gsettings", "list-schemas").Output()
+	out, err := s.execOutput(ctx, "gsettings", "list-schemas")
 	if err != nil {
 		return false
 	}
@@ -99,7 +137,7 @@ func containsAny(s string, needles ...string) bool {
 func (s *SystemProxy) gsettings(args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "gsettings", args...).CombinedOutput()
+	out, err := s.execOutput(ctx, "gsettings", args...)
 	if err != nil {
 		return "", fmt.Errorf("%s: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -116,7 +154,7 @@ func gvariantString(v string) string {
 
 // IsEnabled reports whether the proxy currently points at 127.0.0.1:port.
 func (s *SystemProxy) IsEnabled(port int) bool {
-	if s.backend == BackendEnv {
+	if s.ensureBackend() == BackendEnv {
 		data, err := os.ReadFile(s.envFile())
 		return err == nil && strings.Contains(string(data), fmt.Sprintf("127.0.0.1:%d", port))
 	}
@@ -141,7 +179,7 @@ func (s *SystemProxy) Apply(port int) (string, error) {
 	if port < 1 || port > 65535 {
 		return "", fmt.Errorf("无效的代理端口 %d", port)
 	}
-	if s.backend == BackendEnv {
+	if s.ensureBackend() == BackendEnv {
 		return s.applyEnv(port)
 	}
 	if err := s.backup(); err != nil {
@@ -164,7 +202,7 @@ func (s *SystemProxy) Apply(port int) (string, error) {
 // Disable turns the desktop proxy off. When Kitten Meta replaced an existing
 // desktop proxy, that previous configuration is restored.
 func (s *SystemProxy) Disable() (string, error) {
-	if s.backend == BackendEnv {
+	if s.ensureBackend() == BackendEnv {
 		return s.disableEnv()
 	}
 	if restored, err := s.restoreBackup(); err != nil {
@@ -261,6 +299,9 @@ func (s *SystemProxy) backup() error {
 }
 
 func (s *SystemProxy) backupPath() string { return filepath.Join(s.paths.State, "system-proxy.json") }
+func (s *SystemProxy) envBackupPath() string {
+	return filepath.Join(s.paths.State, "system-proxy-env.json")
+}
 
 func (s *SystemProxy) envFile() string {
 	base := os.Getenv("XDG_CONFIG_HOME")
@@ -290,56 +331,177 @@ func envProxyValues(port int) map[string]string {
 	return values
 }
 
+func (s *SystemProxy) readSystemdEnv() (map[string]string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := s.execOutput(ctx, "systemctl", "--user", "show-environment")
+	if err != nil {
+		return nil, false
+	}
+	res := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimRight(line, "\r")
+		if k, v, ok := strings.Cut(line, "="); ok && k != "" {
+			res[k] = v
+		}
+	}
+	return res, true
+}
+
+func (s *SystemProxy) readEnvFileValues() map[string]string {
+	data, err := os.ReadFile(s.envFile())
+	if err != nil {
+		return nil
+	}
+	res := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok && k != "" {
+			res[k] = v
+		}
+	}
+	return res
+}
+
+func (s *SystemProxy) backupEnv(written map[string]string) error {
+	path := s.envBackupPath()
+	var b envBackup
+	if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &b) == nil && b.Present != nil {
+		b.Written = written
+		data, err := json.MarshalIndent(b, "", "  ")
+		if err != nil {
+			return err
+		}
+		return atomicfile.WriteFile(path, append(data, '\n'), 0o600)
+	}
+	b = envBackup{
+		Values:  map[string]string{},
+		Present: map[string]bool{},
+		Written: written,
+		SavedAt: time.Now().Unix(),
+	}
+	sysEnv, hasSys := s.readSystemdEnv()
+	for _, k := range proxyEnvKeys {
+		if hasSys {
+			if v, ok := sysEnv[k]; ok && v != "" {
+				b.Present[k] = true
+				b.Values[k] = v
+				continue
+			}
+		}
+		if !hasSys {
+			if v, ok := os.LookupEnv(k); ok && v != "" {
+				b.Present[k] = true
+				b.Values[k] = v
+				continue
+			}
+		}
+		b.Present[k] = false
+	}
+	data, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicfile.WriteFile(path, append(data, '\n'), 0o600)
+}
+
 func (s *SystemProxy) applyEnv(port int) (string, error) {
 	values := envProxyValues(port)
+	if err := s.backupEnv(values); err != nil {
+		return "", fmt.Errorf("备份代理环境变量失败：%w", err)
+	}
 	var b strings.Builder
 	b.WriteString("# 由 Kitten Meta 写入；关闭系统代理时会删除此文件。\n")
-	for _, key := range []string{"http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
+	for _, key := range proxyEnvKeys {
 		fmt.Fprintf(&b, "%s=%s\n", key, values[key])
 	}
 	if err := atomicfile.WriteFile(s.envFile(), []byte(b.String()), 0o600); err != nil {
 		return "", fmt.Errorf("写入代理环境变量失败：%w", err)
 	}
-	publishEnv(values, false)
+	s.publishEnvChanges(values, nil)
 	return "系统代理已写入会话环境，新启动的应用生效", nil
 }
 
 func (s *SystemProxy) disableEnv() (string, error) {
+	fileWritten := s.readEnvFileValues()
 	if err := os.Remove(s.envFile()); err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("移除代理环境变量失败：%w", err)
 	}
-	publishEnv(envProxyValues(7900), true)
+	if data, err := os.ReadFile(s.envBackupPath()); err == nil {
+		var b envBackup
+		if json.Unmarshal(data, &b) == nil && b.Present != nil {
+			restore := map[string]string{}
+			var unset []string
+			for _, k := range proxyEnvKeys {
+				if b.Present[k] {
+					restore[k] = b.Values[k]
+				} else {
+					unset = append(unset, k)
+				}
+			}
+			s.publishEnvChanges(restore, unset)
+			_ = os.Remove(s.envBackupPath())
+			if len(restore) > 0 {
+				return "系统代理已关闭，已恢复原有代理环境变量", nil
+			}
+			return "系统代理已关闭", nil
+		}
+		_ = os.Remove(s.envBackupPath())
+	}
+	// Fallback without backup: only unset variables still matching values written by Kitten Meta.
+	if len(fileWritten) > 0 {
+		sysEnv, hasSys := s.readSystemdEnv()
+		var unset []string
+		for _, k := range proxyEnvKeys {
+			expected, ok := fileWritten[k]
+			if !ok {
+				continue
+			}
+			if hasSys {
+				if cur, exists := sysEnv[k]; exists && cur == expected {
+					unset = append(unset, k)
+				}
+			} else if cur, exists := os.LookupEnv(k); exists && cur == expected {
+				unset = append(unset, k)
+			}
+		}
+		s.publishEnvChanges(nil, unset)
+	}
 	return "系统代理已关闭", nil
 }
 
-func publishEnv(values map[string]string, unset bool) {
-	keys := make([]string, 0, len(values))
-	for k := range values {
-		keys = append(keys, k)
+func (s *SystemProxy) publishEnvChanges(setValues map[string]string, unsetKeys []string) {
+	if len(setValues) > 0 {
+		keys := make([]string, 0, len(setValues))
+		for k := range setValues {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		pairs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			pairs = append(pairs, k+"="+setValues[k])
+		}
+		s.runQuiet("dbus-update-activation-environment", pairs...)
+		s.runQuiet("systemctl", append([]string{"--user", "set-environment"}, pairs...)...)
 	}
-	sort.Strings(keys)
-	if unset {
-		// systemd expects names only; the previous code passed "KEY=VAL"
-		// and therefore never removed anything. D-Bus activation has no
-		// unset operation, so clear the values there.
-		runQuiet("systemctl", append([]string{"--user", "unset-environment"}, keys...)...)
+	if len(unsetKeys) > 0 {
+		keys := append([]string(nil), unsetKeys...)
+		sort.Strings(keys)
+		// systemd expects names only; D-Bus activation has no unset operation, so clear values there.
+		s.runQuiet("systemctl", append([]string{"--user", "unset-environment"}, keys...)...)
 		empty := make([]string, 0, len(keys))
 		for _, k := range keys {
 			empty = append(empty, k+"=")
 		}
-		runQuiet("dbus-update-activation-environment", empty...)
-		return
+		s.runQuiet("dbus-update-activation-environment", empty...)
 	}
-	pairs := make([]string, 0, len(keys))
-	for _, k := range keys {
-		pairs = append(pairs, k+"="+values[k])
-	}
-	runQuiet("dbus-update-activation-environment", pairs...)
-	runQuiet("systemctl", append([]string{"--user", "set-environment"}, pairs...)...)
 }
 
-func runQuiet(name string, args ...string) {
+func (s *SystemProxy) runQuiet(name string, args ...string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = exec.CommandContext(ctx, name, args...).Run()
+	_, _ = s.execOutput(ctx, name, args...)
 }

@@ -87,37 +87,37 @@ type LogEntry struct {
 
 // Snapshot is a consistent view of the controller's small state.
 type Snapshot struct {
-	State              State         `json:"state"`
-	Error              string        `json:"error"`
+	State              State               `json:"state"`
+	Error              string              `json:"error"`
 	ProfileID          string              `json:"profile_id"`
 	ProfileName        string              `json:"profile_name"`
 	ProfileKind        string              `json:"profile_kind"`
 	Subscription       config.Subscription `json:"subscription"`
 	Mode               string              `json:"mode"`
-	StartedAt          time.Time     `json:"started_at"`
-	Uptime             time.Duration `json:"uptime"`
-	MixedPort          int           `json:"mixed_port"`
-	APIPort            int           `json:"api_port"`
-	SystemProxy        bool          `json:"system_proxy"`
-	SystemProxyPref    bool          `json:"system_proxy_pref"`
-	SystemProxyBackend string        `json:"system_proxy_backend"`
-	TUN                bool          `json:"tun"`
-	AllowLAN           bool          `json:"allow_lan"`
-	IPv6               bool          `json:"ipv6"`
-	LogLevel           string        `json:"log_level"`
-	TestURL            string        `json:"test_url"`
-	CoreVersion        string        `json:"core_version"`
-	CorePath           string        `json:"core_path"`
-	CoreInstalled      bool          `json:"core_installed"`
-	NetAdmin           bool          `json:"net_admin"`
-	PID                int           `json:"pid"`
-	SystemProxyLabel   string        `json:"system_proxy_label"`
-	AutoStartCore      bool          `json:"auto_start_core"`
-	StopCoreOnQuit     bool          `json:"stop_core_on_quit"`
-	AutoUpdateProfiles bool          `json:"auto_update_profiles"`
-	UpdateInterval     int           `json:"update_interval_hours"`
-	CurrentGroup       string        `json:"current_group"`
-	CurrentNode        string        `json:"current_node"`
+	StartedAt          time.Time           `json:"started_at"`
+	Uptime             time.Duration       `json:"uptime"`
+	MixedPort          int                 `json:"mixed_port"`
+	APIPort            int                 `json:"api_port"`
+	SystemProxy        bool                `json:"system_proxy"`
+	SystemProxyPref    bool                `json:"system_proxy_pref"`
+	SystemProxyBackend string              `json:"system_proxy_backend"`
+	TUN                bool                `json:"tun"`
+	AllowLAN           bool                `json:"allow_lan"`
+	IPv6               bool                `json:"ipv6"`
+	LogLevel           string              `json:"log_level"`
+	TestURL            string              `json:"test_url"`
+	CoreVersion        string              `json:"core_version"`
+	CorePath           string              `json:"core_path"`
+	CoreInstalled      bool                `json:"core_installed"`
+	NetAdmin           bool                `json:"net_admin"`
+	PID                int                 `json:"pid"`
+	SystemProxyLabel   string              `json:"system_proxy_label"`
+	AutoStartCore      bool                `json:"auto_start_core"`
+	StopCoreOnQuit     bool                `json:"stop_core_on_quit"`
+	AutoUpdateProfiles bool                `json:"auto_update_profiles"`
+	UpdateInterval     int                 `json:"update_interval_hours"`
+	CurrentGroup       string              `json:"current_group"`
+	CurrentNode        string              `json:"current_node"`
 }
 
 // ProfileSummary is a profile with cached statistics.

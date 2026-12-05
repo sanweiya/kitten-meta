@@ -18,8 +18,17 @@ import (
 
 type tickMsg time.Time
 type spinnerTickMsg time.Time
+type toastExpireMsg uint64
+type saveLastPageMsg struct {
+	seq  uint64
+	page string
+}
 type eventMsg controller.Event
 type profilesMsg []controller.ProfileSummary
+type logsLoadedMsg struct {
+	logs []controller.LogEntry
+}
+type logsClearedMsg struct{}
 type actionDoneMsg struct {
 	label        string
 	err          error
@@ -39,9 +48,10 @@ type manualCreatedMsg struct {
 	err error
 }
 type execEditorMsg struct {
-	cmd  *exec.Cmd
-	path string
-	id   string
+	cmd      *exec.Cmd
+	path     string
+	id       string
+	original string
 }
 type refreshedMsg struct{}
 type reconcileMsg struct {
@@ -431,7 +441,7 @@ func (m *Model) editProfileCmd(id string) tea.Cmd {
 			parts = []string{"vi"}
 		}
 		cmd := exec.Command(parts[0], append(parts[1:], path)...)
-		return execEditorMsg{cmd: cmd, path: path, id: id}
+		return execEditorMsg{cmd: cmd, path: path, id: id, original: content}
 	}
 }
 
@@ -444,10 +454,28 @@ func (m *Model) finishEditor(msg execEditorMsg, err error) tea.Msg {
 	if readErr != nil {
 		return actionDoneMsg{label: "编辑配置", err: readErr, restoreMouse: true}
 	}
+	if string(content) == msg.original {
+		return actionDoneMsg{label: "编辑配置", info: "配置未修改", restoreMouse: true}
+	}
 	if err := m.ctrl.SaveProfileContent(msg.id, string(content)); err != nil {
 		return actionDoneMsg{label: "编辑配置", err: err, restoreMouse: true}
 	}
 	return actionDoneMsg{label: "编辑配置", restoreMouse: true}
+}
+
+func (m *Model) loadLogsCmd() tea.Cmd {
+	ctrl := m.ctrl
+	return func() tea.Msg {
+		return logsLoadedMsg{logs: ctrl.Logs()}
+	}
+}
+
+func (m *Model) clearLogsCmd() tea.Cmd {
+	ctrl := m.ctrl
+	return func() tea.Msg {
+		ctrl.ClearLogs()
+		return logsClearedMsg{}
+	}
 }
 
 func (m *Model) shutdownAllCmd() tea.Cmd {

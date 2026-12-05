@@ -352,7 +352,7 @@ func (r *Remote) SetUpdateInterval(hours int) error {
 
 // SetPorts updates mixed/controller ports.
 func (r *Remote) SetPorts(mixed, api int) error {
-	return r.call(nil, "set-ports", map[string]any{"mixed": mixed, "api": api}, nil)
+	return r.callLong("set-ports", map[string]any{"mixed": mixed, "api": api}, nil, 180*time.Second)
 }
 
 // SetTestURL updates the latency test URL.
@@ -362,12 +362,12 @@ func (r *Remote) SetTestURL(url string) error {
 
 // SetLogLevel updates the core log level.
 func (r *Remote) SetLogLevel(level string) error {
-	return r.call(nil, "set-log-level", map[string]any{"level": level}, nil)
+	return r.callLong("set-log-level", map[string]any{"level": level}, nil, 180*time.Second)
 }
 
 // SetCorePath stores a custom mihomo path.
 func (r *Remote) SetCorePath(path string) error {
-	return r.call(nil, "set-core-path", map[string]any{"path": path}, nil)
+	return r.callLong("set-core-path", map[string]any{"path": path}, nil, 180*time.Second)
 }
 
 // SetProfileAutoUpdate toggles one profile's auto-update flag.
@@ -378,7 +378,7 @@ func (r *Remote) SetProfileAutoUpdate(id string, enabled bool) error {
 // AddRemoteProfile downloads a subscription.
 func (r *Remote) AddRemoteProfile(url, name string) (config.Profile, error) {
 	var out config.Profile
-	err := r.callLong("add-remote", map[string]any{"url": url, "name": name}, &out, 120*time.Second)
+	err := r.callLong("add-remote", map[string]any{"url": url, "name": name}, &out, 180*time.Second)
 	return out, err
 }
 

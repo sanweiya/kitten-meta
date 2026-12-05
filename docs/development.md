@@ -27,7 +27,7 @@
 - `internal/config`：`settings.json`、`profiles.json`、订阅 YAML 存储与运行态 `config.yaml` 生成（`runtime.go`）
 - `internal/geodata`：`geoip.metadb` 与 `geosite.dat` 校验及多源回退下载
 - `internal/paths`：XDG 路径解析（`paths.Resolve()`）及测试/调试环境变量覆盖
-- `internal/system`：系统代理（GNOME/KDE/env）、开机自启、剪贴板、桌面通知、窗口激活
+- `internal/system`：系统代理（GNOME 等 GSettings / 会话环境变量 env）、开机自启、剪贴板、桌面通知、窗口激活
 - `internal/tray`：SNI 接口（`sni.go`）、菜单构建（`menu.go`）、图标渲染/缓存（`icon.go`）
 - `internal/tui`：Bubble Tea UI（`model.go`、`update.go`、`view.go`、`mouse.go`、`modal.go`、`commands.go`、`theme.go`、`chart.go` 及 7 个 `page_*.go`）
 - `internal/atomicfile`、`internal/netutil`、`internal/version`：原子写文件、共享 HTTP 下载/超时工具、构建版本信息
@@ -40,9 +40,9 @@
 make build
 
 # 测试、静态检查与竞态检测
-make test          # go test ./...
+make test          # go test -count=1 ./...
 make vet           # go vet ./...
-make race          # go test -race ./...
+make race          # go test -race -count=1 ./...
 
 # 真实 mihomo 内核集成测试
 make integration MIHOMO=/path/to/mihomo

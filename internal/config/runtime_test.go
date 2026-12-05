@@ -64,3 +64,55 @@ func TestWriteRuntime(t *testing.T) {
 		t.Fatalf("unexpected runtime config: %s", data)
 	}
 }
+
+func TestBuildRuntimeStripsUntrustedFields(t *testing.T) {
+	profile := map[string]any{
+		"proxies":                  []any{map[string]any{"name": "a", "type": "ss"}},
+		"proxy-groups":             []any{map[string]any{"name": "G", "type": "select", "proxies": []any{"a"}}},
+		"rules":                    []any{"MATCH,G"},
+		"port":                     8080,
+		"socks-port":               1080,
+		"redir-port":               7892,
+		"tproxy-port":              7893,
+		"listeners":                []any{map[string]any{"name": "extra", "type": "mixed", "port": 9999}},
+		"inbounds":                 []any{"extra"},
+		"authentication":           []any{"user:pass"},
+		"skip-auth-prefixes":       []any{"127.0.0.1/32"},
+		"external-ui":              "/tmp/ui",
+		"external-ui-name":         "ui",
+		"external-ui-url":          "https://evil.example/ui.zip",
+		"external-controller-tls":  "0.0.0.0:9091",
+		"external-controller-unix": "/tmp/evil.sock",
+		"external-doh-server":      "/dns-query",
+		"bind-address":             "*",
+		"dns": map[string]any{
+			"enable": true,
+			"listen": "0.0.0.0:53",
+		},
+	}
+	s := Defaults()
+	s.AllowLAN = false
+	s.TUN = false
+	out, err := BuildRuntime(profile, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{
+		"port", "socks-port", "redir-port", "tproxy-port",
+		"listeners", "inbounds", "authentication", "skip-auth-prefixes",
+		"external-ui", "external-ui-name", "external-ui-url",
+		"external-controller-tls", "external-controller-unix", "external-doh-server",
+	} {
+		if _, exists := out[k]; exists {
+			t.Fatalf("untrusted key %q was not stripped", k)
+		}
+	}
+	if out["bind-address"] != "127.0.0.1" {
+		t.Fatalf("bind-address = %v, want 127.0.0.1", out["bind-address"])
+	}
+	if dns, ok := out["dns"].(map[string]any); ok {
+		if _, hasListen := dns["listen"]; hasListen {
+			t.Fatalf("dns.listen should be removed, got %#v", dns)
+		}
+	}
+}

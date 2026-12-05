@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -200,5 +201,82 @@ func TestProfileStoreStatsCacheInvalidation(t *testing.T) {
 	s3 := store.Stats(p.ID)
 	if s3.Rules != 2 {
 		t.Fatalf("stats after SaveContent = %+v, want Rules=2", s3)
+	}
+}
+
+func TestLoadProfilesRecoversCorruptJSON(t *testing.T) {
+	dir := t.TempDir()
+	idx := filepath.Join(dir, "profiles.json")
+	if err := os.WriteFile(idx, []byte("{bad-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadProfiles(idx, filepath.Join(dir, "profiles"))
+	if err != nil {
+		t.Fatalf("expected corrupt index recovery, got %v", err)
+	}
+	if len(store.All()) == 0 {
+		t.Fatal("expected sample profile after recovery")
+	}
+	backups, err := filepath.Glob(idx + ".corrupt-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected corrupt index backup, got %v %v", backups, err)
+	}
+}
+
+func TestProfileStoreNormalizesBase64AndProtectsRenameOnUpdate(t *testing.T) {
+	dir := t.TempDir()
+	store, err := LoadProfiles(filepath.Join(dir, "profiles.json"), filepath.Join(dir, "profiles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(testProfile))
+	p, err := store.AddManual("b64-manual", encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Content(p.ID)
+	if err != nil || got != testProfile {
+		t.Fatalf("AddManual should store decoded YAML, got %q err=%v", got, err)
+	}
+
+	localFile := filepath.Join(dir, "sub.txt")
+	if err := os.WriteFile(localFile, []byte(encoded), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p2, err := store.AddLocalFile(localFile, "b64-local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := store.Content(p2.ID)
+	if err != nil || got2 != testProfile {
+		t.Fatalf("AddLocalFile should store decoded YAML, got %q err=%v", got2, err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Profile-Title", "Airport")
+		_, _ = w.Write([]byte(testProfile))
+	}))
+	defer srv.Close()
+
+	remote, err := store.AddRemote(srv.URL, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Rename(remote.ID, "我的机场"); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := store.Update(remote.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "我的机场" || !updated.CustomName {
+		t.Fatalf("Update overwrote user custom name: %+v", updated)
+	}
+	if err := store.SaveContent(remote.ID, encoded); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := store.Content(remote.ID)
+	if strings.TrimSpace(saved) != strings.TrimSpace(testProfile) {
+		t.Fatalf("SaveContent did not decode base64: %q", saved)
 	}
 }

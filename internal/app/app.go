@@ -220,9 +220,21 @@ func ensureDaemon(p paths.Paths, opts Options) error {
 		}
 		select {
 		case err := <-done:
+			if err == nil {
+				// Lost the startup race cleanly to another daemon still
+				// initializing its socket; keep waiting until deadline.
+				done = nil
+				continue
+			}
+			if ipc.WaitForServer(p.Socket) {
+				return nil
+			}
 			return fmt.Errorf("后台服务启动失败：%v\n%s", err, tailFile(p.DaemonLog, 8))
 		case <-time.After(80 * time.Millisecond):
 		}
+	}
+	if ipc.WaitForServer(p.Socket) {
+		return nil
 	}
 	return fmt.Errorf("后台服务在 8 秒内未就绪\n%s", tailFile(p.DaemonLog, 8))
 }
@@ -249,6 +261,7 @@ func findDaemonBinary() string {
 }
 
 func setupLogging(p paths.Paths, debug bool) {
+	paths.RotateLog(p.TUILog, 2<<20)
 	f, err := os.OpenFile(p.TUILog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return

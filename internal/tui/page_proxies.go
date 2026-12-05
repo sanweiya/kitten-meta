@@ -198,7 +198,7 @@ func (m *Model) proxyNodeLine(p mihomo.Proxy, w int, selected, current bool) str
 	} else if current {
 		nameColor = cMint
 	}
-	line := rowStyle(nameColor, selected, selected || current).Render(marker+" "+padANSI(fitPlain(p.Name, nameW), nameW))
+	line := rowStyle(nameColor, selected, selected || current).Render(marker + " " + padANSI(fitPlain(p.Name, nameW), nameW))
 	if typeW > 0 {
 		typeColor := cDim
 		if current && !selected {

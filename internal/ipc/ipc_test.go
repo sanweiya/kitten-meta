@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -118,5 +120,39 @@ func TestRPCAndEventStream(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("event not received")
+	}
+}
+
+func TestNewServerConcurrentRace(t *testing.T) {
+	dir := t.TempDir()
+	for round := 0; round < 20; round++ {
+		path := filepath.Join(dir, "control.sock")
+		const n = 10
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var winners atomic.Int32
+		servers := make(chan *Server, n)
+
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				srv, err := NewServer(path, nil)
+				if err == nil {
+					winners.Add(1)
+					servers <- srv
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(servers)
+		for srv := range servers {
+			srv.Close()
+		}
+		if winners.Load() != 1 {
+			t.Fatalf("round %d: winners = %d, want 1", round, winners.Load())
+		}
 	}
 }

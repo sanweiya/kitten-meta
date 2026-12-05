@@ -14,6 +14,18 @@ import (
 
 // Update implements tea.Model.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	model, cmd := m.update(msg)
+	if tc := m.consumeToastCmd(); tc != nil {
+		if cmd == nil {
+			cmd = tc
+		} else {
+			cmd = tea.Batch(cmd, tc)
+		}
+	}
+	return model, cmd
+}
+
+func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
@@ -52,6 +64,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.reconcileCmd())
 		}
 		return m, tea.Batch(cmds...)
+	case toastExpireMsg:
+		if uint64(msg) == m.toastSeq && !m.toast.Until.IsZero() && !time.Now().Before(m.toast.Until) {
+			m.toast = Toast{}
+		}
+		return m, nil
+	case saveLastPageMsg:
+		if msg.seq == m.pageSaveSeq && m.ctrl != nil && msg.page != m.settings.LastPage {
+			m.settings.LastPage = msg.page
+			go func(p string) { _ = m.ctrl.SetLastPage(p) }(msg.page)
+		}
+		return m, nil
 	case spinnerTickMsg:
 		if m.busy == "" {
 			m.spinnerActive = false
@@ -62,6 +85,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case eventMsg:
 		cmd := m.handleEvent(controller.Event(msg))
 		return m, tea.Batch(cmd, waitEvent(m.ctrl.Events()))
+	case logsLoadedMsg:
+		m.logs = msg.logs
+		m.pendingLogs = 0
+		m.logFollow = true
+		m.logScroll = len(m.filteredLogs())
+		return m, nil
+	case logsClearedMsg:
+		m.logs = nil
+		m.logScroll = 0
+		return m, nil
 	case profilesMsg:
 		m.profiles = []controller.ProfileSummary(msg)
 		m.syncProfileSelection()
@@ -75,12 +108,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// every key press.
 		if msg.err != nil {
 			m.setToast("error", msg.err.Error())
-		} else if msg.info != "" {
-			m.setToast("info", msg.info)
+		} else {
+			if msg.label == "重启内核" || msg.label == "启动内核" || msg.label == "停止内核" {
+				m.pendingRestart = false
+			}
+			if msg.info != "" {
+				m.setToast("info", msg.info)
+			}
 		}
 		if msg.restoreMouse {
 			// Bubble Tea v1.3.10 disables mouse tracking in ReleaseTerminal but does not re-enable it in RestoreTerminal.
-			return m, tea.Batch(tea.EnableMouseCellMotion, m.reconcileCmd())
+			cmds := []tea.Cmd{tea.EnableMouseCellMotion, m.reconcileCmd()}
+			if tc := m.consumeToastCmd(); tc != nil {
+				cmds = append(cmds, tc)
+			}
+			return m, tea.Batch(cmds...)
 		}
 		return m, m.reconcileCmd()
 	case reconcileMsg:
@@ -114,6 +156,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.setToast("success", "mihomo 已安装 · 按 R 重启内核")
 		m.pendingRestart = true
+		m.pendingRestartPID = m.snap.PID
+		m.pendingRestartStarted = m.snap.StartedAt
 		return m, nil
 	case manualCreatedMsg:
 		m.busy = ""
@@ -160,6 +204,13 @@ func (m *Model) handleEvent(ev controller.Event) tea.Cmd {
 	case controller.EventState:
 		if snap, ok := ev.Data.(controller.Snapshot); ok {
 			m.snap = snap
+			if m.pendingRestart {
+				if snap.State == controller.StateStopped ||
+					snap.State == controller.StateStarting ||
+					(snap.State == controller.StateRunning && (snap.PID != m.pendingRestartPID || !snap.StartedAt.Equal(m.pendingRestartStarted))) {
+					m.pendingRestart = false
+				}
+			}
 		}
 	case controller.EventMetrics, controller.EventTraffic:
 		if metrics, ok := ev.Data.(controller.Metrics); ok {
@@ -297,6 +348,9 @@ func (m *Model) scrollPage(delta int) {
 }
 
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+c" {
+		return m, tea.Quit
+	}
 	if m.modal != nil {
 		return m, m.updateModal(msg)
 	}
@@ -747,9 +801,8 @@ func (m *Model) handleLogsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "p":
 		m.logPause = !m.logPause
 		if !m.logPause {
-			m.logs = m.ctrl.Logs()
-			m.pendingLogs = 0
 			m.logFollow = true
+			return m, m.loadLogsCmd()
 		}
 	case "1":
 		m.logLevel = ""
@@ -761,9 +814,9 @@ func (m *Model) handleLogsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "4":
 		m.logLevel = "error"
 	case "c":
-		m.ctrl.ClearLogs()
 		m.logs = nil
 		m.logScroll = 0
+		return m, m.clearLogsCmd()
 	case "s":
 		return m, m.exportLogsCmd()
 	}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/cx/kitten-meta/internal/config"
@@ -16,8 +17,9 @@ type quietBackend struct {
 	saved string
 }
 
-func (quietBackend) Settings() config.Settings     { return config.Defaults() }
-func (quietBackend) Snapshot() controller.Snapshot { return controller.Snapshot{} }
+func (quietBackend) Settings() config.Settings       { return config.Defaults() }
+func (quietBackend) Snapshot() controller.Snapshot   { return controller.Snapshot{} }
+func (quietBackend) Events() <-chan controller.Event { return nil }
 func (q *quietBackend) SaveProfileContent(_, text string) error {
 	q.saved = text
 	return nil
@@ -84,6 +86,74 @@ func TestFinishEditorAndResumeRestoreMouse(t *testing.T) {
 
 	if _, cmd = m.Update(tea.ResumeMsg{}); !hasEnableMouseCmd(cmd) {
 		t.Fatal("ResumeMsg did not re-enable mouse cell motion")
+	}
+
+	// Unchanged editor buffer must not call SaveProfileContent.
+	tmp2 := filepath.Join(t.TempDir(), "unchanged.yaml")
+	if err := os.WriteFile(tmp2, []byte("port: 7890\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	qb.saved = ""
+	unchanged := m.finishEditor(execEditorMsg{path: tmp2, id: "p1", original: "port: 7890\n"}, nil)
+	if qb.saved != "" {
+		t.Fatalf("unchanged editor content was saved unexpectedly: %q", qb.saved)
+	}
+	if _, cmd = m.Update(unchanged); !hasEnableMouseCmd(cmd) {
+		t.Fatal("unchanged finishEditor did not re-enable mouse cell motion")
+	}
+}
+
+func TestPendingRestartClearsOnlyAfterRealRestart(t *testing.T) {
+	t0 := time.Now().Add(-time.Minute)
+	m := &Model{
+		ctrl: &quietBackend{},
+		snap: controller.Snapshot{State: controller.StateRunning, PID: 100, StartedAt: t0},
+	}
+	m.Update(coreInstallMsg{path: "/bin/mihomo"})
+	if !m.pendingRestart {
+		t.Fatal("pendingRestart should be set after core install")
+	}
+	// Routine 1Hz tick for the same core process must not clear pendingRestart.
+	m.Update(eventMsg(controller.Event{
+		Type: controller.EventState,
+		Data: controller.Snapshot{State: controller.StateRunning, PID: 100, StartedAt: t0},
+	}))
+	if !m.pendingRestart {
+		t.Fatal("routine state tick cleared pendingRestart prematurely")
+	}
+	// A restarted process (new PID / StartedAt) clears pendingRestart.
+	m.Update(eventMsg(controller.Event{
+		Type: controller.EventState,
+		Data: controller.Snapshot{State: controller.StateRunning, PID: 200, StartedAt: time.Now()},
+	}))
+	if m.pendingRestart {
+		t.Fatal("pendingRestart was not cleared after core restart")
+	}
+}
+
+func TestToastExpiresViaTimerMsg(t *testing.T) {
+	m := &Model{ctrl: &quietBackend{}, page: PageLogs}
+	_, cmd := m.Update(ToastMsg{Level: "info", Text: "saved"})
+	if cmd == nil || m.toast.Until.IsZero() {
+		t.Fatal("expected toast and expiry command")
+	}
+	m.toast.Until = time.Now().Add(-time.Millisecond)
+	m.Update(toastExpireMsg(m.toastSeq))
+	if !m.toast.Until.IsZero() {
+		t.Fatalf("toast was not cleared by toastExpireMsg: %+v", m.toast)
+	}
+}
+
+func TestCtrlCQuitsInsideModalAndSearch(t *testing.T) {
+	m := &Model{ctrl: &quietBackend{}, modal: newHelpModal()}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil || cmd() != tea.Quit() {
+		t.Fatal("Ctrl+C did not quit from modal")
+	}
+	m = &Model{ctrl: &quietBackend{}, searchMode: true}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil || cmd() != tea.Quit() {
+		t.Fatal("Ctrl+C did not quit from searchMode")
 	}
 }
 

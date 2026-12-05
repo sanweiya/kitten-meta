@@ -253,10 +253,10 @@ func TestProxiesSortAndGroupDelay(t *testing.T) {
 	m.proxies = controller.ProxiesView{
 		Groups: []string{"节点选择"},
 		Nodes: map[string]mihomo.Proxy{
-			"节点选择": {Name: "节点选择", Type: "Selector", Now: "自动选择", All: []string{"slow", "fast", "自动选择", "timeout"}},
-			"自动选择": {Name: "自动选择", Type: "URLTest", Now: "fast", All: []string{"fast", "slow"}},
-			"slow": {Name: "slow", Type: "Shadowsocks", History: []mihomo.HistoryPoint{{Delay: 320}}},
-			"fast": {Name: "fast", Type: "Shadowsocks", History: []mihomo.HistoryPoint{{Delay: 45}}},
+			"节点选择":    {Name: "节点选择", Type: "Selector", Now: "自动选择", All: []string{"slow", "fast", "自动选择", "timeout"}},
+			"自动选择":    {Name: "自动选择", Type: "URLTest", Now: "fast", All: []string{"fast", "slow"}},
+			"slow":    {Name: "slow", Type: "Shadowsocks", History: []mihomo.HistoryPoint{{Delay: 320}}},
+			"fast":    {Name: "fast", Type: "Shadowsocks", History: []mihomo.HistoryPoint{{Delay: 45}}},
 			"timeout": {Name: "timeout", Type: "Shadowsocks", History: []mihomo.HistoryPoint{{Delay: 100}, {Delay: 0}}},
 		},
 		Order: map[string][]string{
@@ -381,19 +381,19 @@ func TestEmojiBorderAlignment(t *testing.T) {
 	m.proxies = controller.ProxiesView{
 		Groups: []string{"🔰 选择节点", "🌩️Cloudflare", "☁️OneDrive", "🇨🇳国内网站", "🛡安全"},
 		Nodes: map[string]mihomo.Proxy{
-			"🔰 选择节点":      {Name: "🔰 选择节点", Type: "Selector", Now: "🌩️Node1", All: []string{"🌩️Node1", "🇨🇳Node2"}},
+			"🔰 选择节点":       {Name: "🔰 选择节点", Type: "Selector", Now: "🌩️Node1", All: []string{"🌩️Node1", "🇨🇳Node2"}},
 			"🌩️Cloudflare": {Name: "🌩️Cloudflare", Type: "Selector", Now: "DIRECT", All: []string{"DIRECT", "🌩️Node1"}},
 			"☁️OneDrive":   {Name: "☁️OneDrive", Type: "Selector", Now: "DIRECT", All: []string{"DIRECT"}},
-			"🇨🇳国内网站":      {Name: "🇨🇳国内网站", Type: "Selector", Now: "DIRECT", All: []string{"DIRECT"}},
+			"🇨🇳国内网站":       {Name: "🇨🇳国内网站", Type: "Selector", Now: "DIRECT", All: []string{"DIRECT"}},
 			"🛡安全":          {Name: "🛡安全", Type: "Selector", Now: "DIRECT", All: []string{"DIRECT"}},
 			"🌩️Node1":      {Name: "🌩️Node1", Type: "Shadowsocks"},
 			"🇨🇳Node2":      {Name: "🇨🇳Node2", Type: "Shadowsocks"},
 		},
 		Order: map[string][]string{
-			"🔰 选择节点":      {"🌩️Node1", "🇨🇳Node2"},
+			"🔰 选择节点":       {"🌩️Node1", "🇨🇳Node2"},
 			"🌩️Cloudflare": {"DIRECT", "🌩️Node1"},
 			"☁️OneDrive":   {"DIRECT"},
-			"🇨🇳国内网站":      {"DIRECT"},
+			"🇨🇳国内网站":       {"DIRECT"},
 			"🛡安全":          {"DIRECT"},
 		},
 	}
@@ -497,8 +497,8 @@ func TestProxiesDefaultSelectsActiveNode(t *testing.T) {
 	m.proxies = controller.ProxiesView{
 		Groups: []string{"节点选择", "自动选择"},
 		Nodes: map[string]mihomo.Proxy{
-			"节点选择": {Name: "节点选择", Type: "Selector", Now: "node-b", All: []string{"node-a", "node-b", "node-c"}},
-			"自动选择": {Name: "自动选择", Type: "URLTest", Now: "node-c", All: []string{"node-a", "node-b", "node-c"}},
+			"节点选择":   {Name: "节点选择", Type: "Selector", Now: "node-b", All: []string{"node-a", "node-b", "node-c"}},
+			"自动选择":   {Name: "自动选择", Type: "URLTest", Now: "node-c", All: []string{"node-a", "node-b", "node-c"}},
 			"node-a": {Name: "node-a", Type: "Shadowsocks"},
 			"node-b": {Name: "node-b", Type: "Shadowsocks"},
 			"node-c": {Name: "node-c", Type: "Shadowsocks"},

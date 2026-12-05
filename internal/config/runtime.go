@@ -16,6 +16,27 @@ func BuildRuntime(profile map[string]any, s Settings) (map[string]any, error) {
 		return nil, fmt.Errorf("配置文件格式无效")
 	}
 	cfg := deepCopyMap(profile)
+	// Strip untrusted inbound, controller, and auth fields that remote
+	// subscriptions could otherwise use to expose extra listening ports.
+	for _, key := range []string{
+		"port",
+		"socks-port",
+		"redir-port",
+		"tproxy-port",
+		"listeners",
+		"inbounds",
+		"authentication",
+		"skip-auth-prefixes",
+		"external-ui",
+		"external-ui-name",
+		"external-ui-url",
+		"external-controller-tls",
+		"external-controller-unix",
+		"external-controller-pipe",
+		"external-doh-server",
+	} {
+		delete(cfg, key)
+	}
 	cfg["mixed-port"] = s.MixedPort
 	cfg["allow-lan"] = s.AllowLAN
 	cfg["mode"] = s.Mode
@@ -25,6 +46,8 @@ func BuildRuntime(profile map[string]any, s Settings) (map[string]any, error) {
 	cfg["secret"] = s.APISecret
 	if s.AllowLAN {
 		cfg["bind-address"] = "*"
+	} else {
+		cfg["bind-address"] = "127.0.0.1"
 	}
 	if _, ok := cfg["unified-delay"]; !ok {
 		cfg["unified-delay"] = true
@@ -64,6 +87,7 @@ func BuildRuntime(profile map[string]any, s Settings) (map[string]any, error) {
 			dns = map[string]any{}
 		}
 		dns["enable"] = true
+		delete(dns, "listen")
 		if _, ok := dns["enhanced-mode"]; !ok {
 			dns["enhanced-mode"] = "fake-ip"
 		}
@@ -76,6 +100,10 @@ func BuildRuntime(profile map[string]any, s Settings) (map[string]any, error) {
 		if _, ok := dns["nameserver"]; !ok {
 			dns["nameserver"] = []any{"https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"}
 		}
+		cfg["dns"] = dns
+	} else if dns, ok := cfg["dns"].(map[string]any); ok && dns != nil {
+		// Prevent untrusted subscriptions from opening DNS listen ports when TUN is off.
+		delete(dns, "listen")
 		cfg["dns"] = dns
 	}
 	cfg["tun"] = tun

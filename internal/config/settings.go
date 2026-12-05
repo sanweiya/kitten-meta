@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cx/kitten-meta/internal/atomicfile"
 )
@@ -85,24 +87,36 @@ type SettingsStore struct {
 }
 
 // Load reads settings from path, creating defaults on first run.
+// If the file contains corrupt JSON, it is moved aside and defaults are restored.
 func LoadSettings(path string) (*SettingsStore, error) {
 	st := &SettingsStore{path: path, s: Defaults()}
+	needSave := false
 	if data, err := os.ReadFile(path); err == nil {
 		// Start from defaults so newly added fields keep sensible values when
 		// an older settings file does not contain them.
 		if err := json.Unmarshal(data, &st.s); err != nil {
-			return nil, fmt.Errorf("读取设置 %s: %w", path, err)
+			backup := path + ".corrupt-" + time.Now().Format("20060102-150405")
+			if rerr := os.Rename(path, backup); rerr == nil {
+				log.Printf("设置文件损坏，已备份至 %s 并恢复默认设置：%v", backup, err)
+			} else {
+				log.Printf("设置文件损坏（备份失败：%v），已恢复默认设置：%v", rerr, err)
+			}
+			st.s = Defaults()
+			needSave = true
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("读取设置 %s: %w", path, err)
+	} else {
+		needSave = true
 	}
 	if st.s.APISecret == "" {
 		st.s.APISecret = newSecret()
+		needSave = true
 	}
 	if err := st.s.Validate(); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+	if needSave {
 		if err := st.Save(); err != nil {
 			return nil, err
 		}

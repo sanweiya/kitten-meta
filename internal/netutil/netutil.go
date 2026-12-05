@@ -144,7 +144,11 @@ func Download(ctx context.Context, rawURL string, proxyPort int, maxBytes int64,
 		}
 		total := resp.ContentLength
 		var buf bytes.Buffer
-		buf.Grow(int(min64(total, 64<<20)))
+		if total > 0 {
+			buf.Grow(int(min64(total, min64(maxBytes, 8<<20))))
+		} else {
+			buf.Grow(64 * 1024)
+		}
 		done := int64(0)
 		chunk := make([]byte, 64*1024)
 		for {
